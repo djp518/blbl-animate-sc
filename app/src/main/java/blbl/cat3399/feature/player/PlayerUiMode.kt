@@ -18,6 +18,7 @@ import blbl.cat3399.core.ui.UiScale
 import blbl.cat3399.core.ui.uiScaler
 import blbl.cat3399.core.ui.userScaledContext
 import blbl.cat3399.databinding.ActivityPlayerBinding
+import blbl.cat3399.databinding.IncludeLiveSuperChatHistoryPanelContentBinding
 import blbl.cat3399.feature.video.VideoCardAdapter
 import blbl.cat3399.feature.video.comment.VideoCommentsAdapter
 import kotlin.math.abs
@@ -736,7 +737,8 @@ internal object PlayerUiMode {
             baseCornerRadiusPx = base.settingsPanelCornerRadiusPx,
             baseElevationPx = base.settingsPanelElevationPx,
         )
-        (binding.recyclerLiveSuperChatHistory.parent?.parent as? View)?.let { applyPadding(it, base.settingsContainerPadding) }
+        val scHistoryViews = IncludeLiveSuperChatHistoryPanelContentBinding.bind(binding.liveSuperChatHistoryPanel)
+        (scHistoryViews.recyclerLiveSuperChatHistory.parent?.parent as? View)?.let { applyPadding(it, base.settingsContainerPadding) }
 
         applyCardPanel(
             panel = binding.commentsPanel,

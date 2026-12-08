@@ -54,6 +54,7 @@ import blbl.cat3399.core.ui.Immersive
 import blbl.cat3399.core.ui.popup.AppPopup
 import blbl.cat3399.core.ui.popup.PopupHost
 import blbl.cat3399.databinding.ActivityPlayerBinding
+import blbl.cat3399.databinding.IncludeLiveSuperChatHistoryPanelContentBinding
 import blbl.cat3399.databinding.ViewLiveSuperChatOverlayBinding
 import blbl.cat3399.feature.player.AudioBalanceLevel
 import blbl.cat3399.feature.player.PlayerBufferingOverlayController
@@ -111,6 +112,9 @@ class LivePlayerActivity : BaseActivity() {
     private val superChatHistoryStore = LiveSuperChatHistoryStore()
     private val superChatHistoryAdapter = LiveSuperChatHistoryAdapter()
     private val superChatHistoryReturnFocus = FocusReturn()
+    private val superChatHistoryViews by lazy {
+        IncludeLiveSuperChatHistoryPanelContentBinding.bind(binding.liveSuperChatHistoryPanel)
+    }
 
     private var player: BlblPlayerEngine? = null
     private var ijkRenderView: View? = null
@@ -1224,10 +1228,10 @@ class LivePlayerActivity : BaseActivity() {
     }
 
     private fun setupSuperChatHistoryPanel() {
-        binding.recyclerLiveSuperChatHistory.adapter = superChatHistoryAdapter
-        binding.recyclerLiveSuperChatHistory.layoutManager =
+        superChatHistoryViews.recyclerLiveSuperChatHistory.adapter = superChatHistoryAdapter
+        superChatHistoryViews.recyclerLiveSuperChatHistory.layoutManager =
             androidx.recyclerview.widget.LinearLayoutManager(this)
-        binding.recyclerLiveSuperChatHistory.itemAnimator = null
+        superChatHistoryViews.recyclerLiveSuperChatHistory.itemAnimator = null
         refreshSuperChatHistoryUi()
     }
 
@@ -1271,16 +1275,16 @@ class LivePlayerActivity : BaseActivity() {
     }
 
     private fun focusSuperChatHistoryPanel() {
-        binding.recyclerLiveSuperChatHistory.post {
-            val child = binding.recyclerLiveSuperChatHistory.getChildAt(0)
+        superChatHistoryViews.recyclerLiveSuperChatHistory.post {
+            val child = superChatHistoryViews.recyclerLiveSuperChatHistory.getChildAt(0)
             if (child != null) {
                 child.requestFocus()
                 return@post
             }
-            binding.recyclerLiveSuperChatHistory.scrollToPosition(0)
-            binding.recyclerLiveSuperChatHistory.post {
-                val first = binding.recyclerLiveSuperChatHistory.getChildAt(0)
-                (first ?: binding.recyclerLiveSuperChatHistory).requestFocus()
+            superChatHistoryViews.recyclerLiveSuperChatHistory.scrollToPosition(0)
+            superChatHistoryViews.recyclerLiveSuperChatHistory.post {
+                val first = superChatHistoryViews.recyclerLiveSuperChatHistory.getChildAt(0)
+                (first ?: superChatHistoryViews.recyclerLiveSuperChatHistory).requestFocus()
             }
         }
     }
@@ -1288,8 +1292,8 @@ class LivePlayerActivity : BaseActivity() {
     private fun refreshSuperChatHistoryUi() {
         val snapshot = superChatHistoryStore.snapshot()
         superChatHistoryAdapter.submit(snapshot)
-        binding.tvLiveSuperChatHistoryCount.text = "${snapshot.size} 条"
-        binding.tvLiveSuperChatHistoryEmpty.visibility =
+        superChatHistoryViews.tvLiveSuperChatHistoryCount.text = "${snapshot.size} 条"
+        superChatHistoryViews.tvLiveSuperChatHistoryEmpty.visibility =
             if (snapshot.isEmpty()) View.VISIBLE else View.GONE
     }
 
