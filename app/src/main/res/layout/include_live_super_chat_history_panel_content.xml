@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<merge xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <LinearLayout
+        android:id="@+id/row_live_super_chat_history_header"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <TextView
+            android:id="@+id/tv_live_super_chat_history_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/live_super_chat_history_title"
+            android:textColor="?attr/colorOnSurface"
+            android:textSize="@dimen/player_info_tab_text_size"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tv_live_super_chat_history_count"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:textColor="?android:attr/textColorSecondary"
+            android:textSize="@dimen/player_comment_sort_label_text_size" />
+    </LinearLayout>
+
+    <View
+        android:id="@+id/divider_live_super_chat_history"
+        android:layout_width="0dp"
+        android:layout_height="1dp"
+        android:layout_marginTop="10dp"
+        android:background="#14FFFFFF"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/row_live_super_chat_history_header" />
+
+    <FrameLayout
+        android:id="@+id/live_super_chat_history_content"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:layout_marginTop="@dimen/player_side_panel_content_margin_top"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/divider_live_super_chat_history">
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/recycler_live_super_chat_history"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clipChildren="false"
+            android:clipToPadding="false"
+            android:paddingStart="@dimen/player_side_panel_recycler_padding"
+            android:paddingTop="@dimen/focus_safe_padding_v"
+            android:paddingEnd="@dimen/player_side_panel_recycler_padding"
+            android:paddingBottom="@dimen/focus_safe_padding_v" />
+
+        <TextView
+            android:id="@+id/tv_live_super_chat_history_empty"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:padding="@dimen/player_comments_hint_padding"
+            android:text="@string/live_super_chat_history_empty"
+            android:textColor="?android:attr/textColorSecondary"
+            android:textSize="@dimen/player_comments_hint_text_size"
+            android:visibility="gone" />
+    </FrameLayout>
+
+</merge>

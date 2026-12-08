@@ -4,22 +4,25 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.Movie
+import android.graphics.drawable.Animatable
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.view.View
 import android.widget.ImageView
 import androidx.collection.LruCache
 import blbl.cat3399.R
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.util.WeakHashMap
 
@@ -62,6 +65,9 @@ object ImageLoader {
             val drawable = view.drawable
             if (drawable != null && drawable !== placeholder) {
                 inFlight.remove(view)?.cancel()
+                if (drawable is Animatable && !drawable.isRunning) {
+                    runCatching { drawable.start() }
+                }
                 return
             }
             // If the same URL is already loading, keep the current placeholder.
@@ -115,13 +121,11 @@ object ImageLoader {
     }
 
     /**
-     * 把字节解成可播放的动图；不是动图（或 API < 28 / 解码失败）返回 null，交给静态路径。
+     * 把字节解成可播放的动图；不是动图或解码失败返回 null，交给静态路径。
      *
-     * 不用 URL 后缀判定、直接看 magic bytes：这样即便服务端给的是无后缀 / 后缀不准的 URL
-     * 也能播，而且静态图走的是与改之前完全一致的 [BitmapFactory] 路径。
-     *
-     * GIF 优先走 [MovieGifDrawable]（API 1 的 [android.graphics.Movie]，自己驱动），
-     * 其余（动画 WebP）走 ImageDecoder / [AnimatedImageDrawable]。
+     * GIF 优先走 [MovieGifDrawable]（离屏软件 Bitmap + 自己驱动，兼容 Android 6 硬件加速）。
+     * 动画 WebP 在 API >= 28 走 [AnimatedImageDrawable]，在 API < 28 (含 Android 6) 走
+     * [WebpAnimatedDrawable]。
      */
     private fun decodeAnimated(bytes: ByteArray): Drawable? {
         // 超过上限就不按动图播：[Movie] 会把整份数据留在内存里，超大 GIF 有 OOM 风险，
@@ -132,25 +136,38 @@ object ImageLoader {
         }
 
         if (AnimatedImageFormat.isGif(bytes)) {
-            val movie = runCatching { Movie.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+            val movie =
+                runCatching { Movie.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+                    ?: runCatching { Movie.decodeStream(ByteArrayInputStream(bytes)) }.getOrNull()
             if (movie == null) {
                 AppLog.w(TAG, "gif movie decode failed size=${bytes.size}")
                 return null
             }
-            // duration()==0 说明是单帧 GIF，没必要按动图播，交给静态路径省下每 100ms 一次的调度。
-            // 尺寸为 0 是异常 GIF（Movie 解不出画面），同样交回静态路径。
-            if (movie.duration() <= 0 || movie.width() <= 0 || movie.height() <= 0) {
+            if (movie.width() <= 0 || movie.height() <= 0) {
                 AppLog.w(
                     TAG,
-                    "gif not playable size=${bytes.size} duration=${movie.duration()} " +
-                        "${movie.width()}x${movie.height()}",
+                    "gif invalid size=${bytes.size} ${movie.width()}x${movie.height()}",
                 )
                 return null
+            }
+            val durationMs = movie.duration()
+            if (durationMs <= 0) {
+                val frameCount = AnimatedImageFormat.countGifFrames(bytes)
+                if (frameCount < 2) {
+                    AppLog.d(TAG, "gif single-frame size=${bytes.size} ${movie.width()}x${movie.height()}")
+                    return null
+                }
+                return MovieGifDrawable(movie, fallbackDurationMs = frameCount * 100)
             }
             return MovieGifDrawable(movie)
         }
 
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            if (!AnimatedImageFormat.isAnimatedWebp(bytes)) return null
+            val parsed = WebpAnimationParser.parse(bytes) ?: return null
+            return WebpAnimatedDrawable.create(parsed)
+        }
+
         return try {
             val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
             ImageDecoder.decodeDrawable(source) as? AnimatedImageDrawable
@@ -174,23 +191,28 @@ object ImageLoader {
         url: String,
     ) {
         view.setImageDrawable(drawable)
-        if (drawable is MovieGifDrawable) view.addOnAttachStateChangeListener(drawable)
+        if (drawable is View.OnAttachStateChangeListener) {
+            view.addOnAttachStateChangeListener(drawable)
+        }
         AppLog.d(TAG, "animated bound url=$url ${drawable.intrinsicWidth}x${drawable.intrinsicHeight}")
         view.post {
             if ((view.getTag(R.id.tag_image_loader_url) as? String) != url) return@post
             if (view.drawable !== drawable) return@post
             when (drawable) {
-                is AnimatedImageDrawable -> runCatching { drawable.start() }
+                is Animatable -> runCatching { drawable.start() }
                 else -> drawable.invalidateSelf()
             }
         }
     }
 
-    /** 换图 / 清空前把上一张动图收干净：摘监听、停动画，避免旧 GIF 在后台继续占调度。 */
+    /** 换图 / 清空前把上一张动图收干净：摘监听、停动画，避免旧动图在后台继续占调度。 */
     private fun detachAnimated(view: ImageView) {
-        when (val previous = view.drawable) {
-            is MovieGifDrawable -> view.removeOnAttachStateChangeListener(previous)
-            is AnimatedImageDrawable -> runCatching { previous.stop() }
+        val previous = view.drawable ?: return
+        if (previous is View.OnAttachStateChangeListener) {
+            view.removeOnAttachStateChangeListener(previous)
+        }
+        if (previous is Animatable) {
+            runCatching { previous.stop() }
         }
     }
 

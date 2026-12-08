@@ -98,6 +98,7 @@ private object LivePlayerSettingKeys {
     const val HIGH_BITRATE = "high_bitrate"
     const val AUDIO_BALANCE = "audio_balance"
     const val PLAYER_ENGINE = "player_engine"
+    const val SUPER_CHAT_HISTORY = "super_chat_history"
     const val DEBUG_INFO = "debug_info"
 }
 
@@ -107,6 +108,9 @@ class LivePlayerActivity : BaseActivity() {
     private lateinit var binding: ActivityPlayerBinding
     private lateinit var upQuickCard: PlayerUpQuickCardController
     private lateinit var superChatOverlay: LiveSuperChatOverlayController
+    private val superChatHistoryStore = LiveSuperChatHistoryStore()
+    private val superChatHistoryAdapter = LiveSuperChatHistoryAdapter()
+    private val superChatHistoryReturnFocus = FocusReturn()
 
     private var player: BlblPlayerEngine? = null
     private var ijkRenderView: View? = null
@@ -247,2201 +251,46 @@ class LivePlayerActivity : BaseActivity() {
                 ?.takeIf { it.isNotBlank() }
         session =
             LiveSession(
-                engineKind = PlayerEngineKind.fromPrefValue(prefs.playerEngineKind),
-                highBitrateEnabled = prefs.liveHighBitrateEnabled,
-                danmaku = DanmakuSessionSettings(
-                    enabled = prefs.danmakuEnabled,
-                    opacity = prefs.danmakuOpacity,
-                    textSizeSp = prefs.danmakuTextSizeSp,
-                    fontWeight = DanmakuFontWeight.fromPrefValue(prefs.danmakuFontWeight),
-                    strokeWidthPx = prefs.danmakuStrokeWidthPx,
-                    speedLevel = prefs.danmakuSpeed,
-                    area = prefs.danmakuArea,
-                    laneDensity = DanmakuLaneDensity.fromPrefValue(prefs.danmakuLaneDensity),
-                ),
-                debugEnabled = prefs.playerDebugEnabled,
-            )
-        if (sessionOverrideJson != null) {
-            session = session.restoreFromEngineSwitchJsonString(sessionOverrideJson)
-        }
-        superChatOverlay =
-            LiveSuperChatOverlayController(
-                binding = ViewLiveSuperChatOverlayBinding.bind(binding.liveSuperChatStub.inflate()),
-                scope = lifecycleScope,
-            ).also {
-                it.setEnabled(session.danmaku.enabled)
-            }
-
-        // Live: no seek bar.
-        binding.seekProgress.visibility = View.GONE
-        binding.tvTime.visibility = View.GONE
-        binding.btnSubtitle.visibility = View.GONE
-        binding.tvSeekHint.visibility = View.GONE
-        binding.btnPrev.visibility = View.GONE
-        binding.btnNext.visibility = View.GONE
-        binding.tvOnline.visibility = View.GONE
-        binding.llTitleMeta.visibility = View.GONE
-        binding.btnUp.visibility = View.GONE
-        binding.btnLike.visibility = View.GONE
-        binding.btnCoin.visibility = View.GONE
-        binding.btnFav.visibility = View.GONE
-        binding.btnListPanel.visibility = View.GONE
-        binding.btnClosePlayer.visibility = View.GONE
-        binding.btnComments.visibility = View.GONE
-
-        setupUpQuickCard()
-        binding.btnBack.setOnClickListener { finish() }
-
-        val desiredEngineKind = session.engineKind
-        val engineKind =
-            if (desiredEngineKind == PlayerEngineKind.IjkPlayer && !IjkPlayerPlugin.isInstalled(this)) {
-                val status = IjkPlayerPlugin.status(this)
-                val text =
-                    if (status == IjkPlayerPlugin.InstallStatus.NeedsUpdate) {
-                        "IjkPlayer æ’ä»¶éœ€è¦æ›´æ–°ï¼Œå·²ä¸´æ—¶ä½¿ç”¨ ExoPlayer"
-                    } else {
-                        "IjkPlayer æ’ä»¶æœªå®‰è£…ï¼Œå·²ä¸´æ—¶ä½¿ç”¨ ExoPlayer"
-                    }
-                AppToast.showLong(this, text)
-                IjkPlayerPluginUi.ensureInstalled(this) {
-                    if (!isFinishing && !isDestroyed) recreate()
-                }
-                PlayerEngineKind.ExoPlayer
-            } else {
-                desiredEngineKind
-            }
-        if (session.engineKind != engineKind) {
-            session = session.copy(engineKind = engineKind)
-        }
-        val engine: BlblPlayerEngine =
-            when (engineKind) {
-                PlayerEngineKind.IjkPlayer -> {
-                    IjkPlayerEngine(context = this)
-                }
-                PlayerEngineKind.ExoPlayer ->
-                    ExoPlayerEngine(
-                        context = this,
-                        onTransferHost = { _, host ->
-                            debug.videoTransferHost = host
-                        },
-                        onBytesTransferred = { _, bytes ->
-                            recordBufferingTransferBytes(bytes)
-                        },
-                        onLiveHlsDebugInfo = { info ->
-                            liveHlsDebugInfo = info
-                        },
-                        audioBalanceLevel = AudioBalanceLevel.fromPrefValue(prefs.playerAudioBalanceLevel),
-                    )
-            }
-        player = engine
-        applyRenderForEngine(engine, prefs)
-        (engine as? ExoPlayerEngine)?.exoPlayer?.addAnalyticsListener(
-            object : AnalyticsListener {
-                override fun onVideoDecoderInitialized(
-                    eventTime: EventTime,
-                    decoderName: String,
-                    initializedTimestampMs: Long,
-                    initializationDurationMs: Long,
-                ) {
-                    debug.videoDecoderName = decoderName
-                }
-
-                override fun onVideoInputFormatChanged(eventTime: EventTime, format: Format, decoderReuseEvaluation: DecoderReuseEvaluation?) {
-                    debug.videoInputWidth = format.width.takeIf { it > 0 }
-                    debug.videoInputHeight = format.height.takeIf { it > 0 }
-                    debug.videoInputFps = format.frameRate.takeIf { it > 0f }
-                }
-
-                override fun onDroppedVideoFrames(eventTime: EventTime, droppedFrames: Int, elapsedMs: Long) {
-                    debug.droppedFramesTotal += droppedFrames.toLong().coerceAtLeast(0L)
-                }
-
-                override fun onVideoFrameProcessingOffset(eventTime: EventTime, totalProcessingOffsetUs: Long, frameCount: Int) {
-                    val now = eventTime.realtimeMs
-                    val last = debug.renderFpsLastAtMs
-                    debug.renderFpsLastAtMs = now
-                    if (last == null) return
-                    val deltaMs = now - last
-                    if (deltaMs <= 0L || deltaMs > 60_000L) return
-                    val frames = frameCount.coerceAtLeast(0)
-                    if (frames == 0) return
-                    debug.renderFps = (frames * 1000f) / deltaMs.toFloat()
-                }
-            },
-        )
-        liveDanmakuBaseUptimeMs = SystemClock.elapsedRealtime()
-        liveDanmakuLastAppendMs = Int.MIN_VALUE
-        binding.danmakuView.setPositionProvider { liveDanmakuPositionMs() }
-        binding.danmakuView.setIsPlayingProvider { player?.isPlaying == true }
-        binding.danmakuView.setPlaybackSpeedProvider { player?.playbackSpeed ?: 1.0f }
-        binding.danmakuView.setConfigProvider { session.danmaku.toConfig() }
-
-        engine.addListener(
-            object : BlblPlayerEngine.Listener {
-                override fun onPlayerError(error: Throwable) {
-                    if (shouldSuppressPlayerError(error)) {
-                        resetBufferingOverlayState()
-                        return
-                    }
-                    AppLog.e("LivePlayer", "onPlayerError", error)
-                    val playbackException = error as? PlaybackException
-                    if (playbackException != null && tryRecoverBehindLiveWindow(playbackException)) {
-                        return
-                    }
-                    if (tryAutoFailoverOnError(error)) {
-                        return
-                    }
-                    resetBufferingOverlayState()
-                    if (playbackException != null) {
-                        AppToast.show(this@LivePlayerActivity, "æ’­æ”¾å¤±è´¥ï¼š${playbackException.errorCodeName}")
-                        return
-                    }
-                    AppToast.showLong(this@LivePlayerActivity, "æ’­æ”¾å¤±è´¥ï¼š${error.message ?: "æœªçŸ¥é”™è¯¯"}")
-                }
-
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    updatePlayPauseIcon(isPlaying)
-                    noteUserInteraction()
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_BUFFERING && debug.lastPlaybackState != Player.STATE_BUFFERING && engine.playWhenReady) {
-                        debug.rebufferCount++
-                    }
-                    when (playbackState) {
-                        Player.STATE_BUFFERING ->
-                            showBufferingOverlay(
-                                resetSpeedSample = debug.lastPlaybackState != Player.STATE_BUFFERING,
-                            )
-                        Player.STATE_READY,
-                        Player.STATE_IDLE,
-                        Player.STATE_ENDED -> resetBufferingOverlayState()
-                    }
-                    debug.lastPlaybackState = playbackState
-                }
-
-                override fun onVideoSizeChanged(width: Int, height: Int) {
-                    if (engine.kind != PlayerEngineKind.IjkPlayer) return
-                    if (width <= 0 || height <= 0) return
-                    debug.videoInputWidth = width
-                    debug.videoInputHeight = height
-                    binding.ijkAspect.setAspectRatio(width.toFloat() / height.toFloat())
-                }
-            },
-        )
-
-        binding.btnPlayPause.setOnClickListener {
-            val p = player ?: return@setOnClickListener
-            if (p.isPlaying) p.pause() else p.play()
-            setControlsVisible(true)
-        }
-        binding.btnAdvanced.setOnClickListener {
-            val willShow = binding.settingsPanel.visibility != View.VISIBLE
-            setControlsVisible(true)
-            if (willShow) {
-                settingsPanelReturnFocus.capture(currentFocus)
-                binding.settingsPanel.visibility = View.VISIBLE
-                onTouchOverlayStateChanged()
-                focusSettingsPanel()
-            } else {
-                // Restore focus before hiding the panel to avoid a visible focus "double jump".
-                settingsPanelReturnFocus.restoreAndClear(fallback = binding.btnAdvanced, postOnFail = false)
-                binding.settingsPanel.visibility = View.GONE
-                onTouchOverlayStateChanged()
-            }
-        }
-        binding.btnDanmaku.setOnClickListener {
-            session = session.copy(danmaku = session.danmaku.copy(enabled = !session.danmaku.enabled))
-            binding.danmakuView.invalidate()
-            superChatOverlay.setEnabled(session.danmaku.enabled)
-            updateDanmakuButton()
-            setControlsVisible(true)
-        }
-
-        binding.playerView.setOnClickListener {
-            if (binding.settingsPanel.visibility == View.VISIBLE) {
-                setControlsVisible(true)
-                settingsPanelReturnFocus.restoreAndClear(fallback = binding.btnAdvanced, postOnFail = false)
-                binding.settingsPanel.visibility = View.GONE
-                onTouchOverlayStateChanged()
-                return@setOnClickListener
-            }
-            toggleControls()
-        }
-        initTouchGestures()
-
-        binding.root.isFocusableInTouchMode = true
-        binding.root.requestFocus()
-
-        setupSettingsPanel()
-        // Live default: keep OSD hidden. User brings it up via D-pad / OK / Menu keys.
-        binding.settingsPanel.visibility = View.GONE
-        setControlsVisible(false)
-        updateDanmakuButton()
-
-        lifecycleScope.launch { loadAndPlay(initial = true) }
-    }
-
-    private fun prepareTransientPlaybackExit() {
-        val engine = player ?: return
-        val shouldResume = engine.isPlaying || engine.playWhenReady
-        transientPlaybackResumeRequested = shouldResume
-        engine.pause()
-    }
-
-    private fun consumeTransientPlaybackResumeIfNeeded() {
-        val shouldResume = transientPlaybackResumeRequested ?: return
-        transientPlaybackResumeRequested = null
-        if (exitRequested || isFinishing || isDestroyed || isChangingConfigurations) return
-        val engine = player ?: return
-        if (shouldResume) {
-            engine.playWhenReady = true
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        PlayerOsdSizing.applyTheme(this)
-        PlayerUiMode.applyLive(this, binding)
-        initTouchGestures()
-        consumeTransientPlaybackResumeIfNeeded()
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) Immersive.apply(this, BiliClient.prefs.fullscreenEnabled)
-    }
-
-    private fun setupUpQuickCard() {
-        binding.btnUpQuickProfile.nextFocusDownId = R.id.btn_play_pause
-        binding.btnUpQuickFollow.nextFocusDownId = R.id.btn_play_pause
-        listOf(
-            binding.btnPlayPause,
-            binding.btnDanmaku,
-            binding.btnAdvanced,
-        ).forEach { it.nextFocusUpId = R.id.btn_up_quick_profile }
-        upQuickCard.setupActions()
-        upQuickCard.setOwner(mid = roomUid, name = roomUname, avatar = roomFace)
-        upQuickCard.refreshFollowStateIfNeeded(force = false)
-    }
-
-    private fun updateLiveUpQuickCardOwner(info: BiliApi.LiveRoomInfo) {
-        roomUid = info.uid.takeIf { it > 0L } ?: roomUid
-        roomUname =
-            info.uname
-                ?.trim()
-                ?.takeIf { it.isNotBlank() }
-                ?: roomUname
-        roomFace =
-            info.faceUrl
-                ?.trim()
-                ?.takeIf { it.isNotBlank() }
-                ?: roomFace
-        upQuickCard.setOwner(mid = roomUid, name = roomUname, avatar = roomFace)
-        upQuickCard.refreshFollowStateIfNeeded(force = false)
-    }
-
-    override fun onStop() {
-        touchController?.onStop()
-        clearLiveCustomShortcutPending()
-        super.onStop()
-    }
-
-    override fun onDestroy() {
-        val t0 = SystemClock.elapsedRealtime()
-        AppLog.i("LivePlayer", "activity:onDestroy:start")
-        transientPlaybackResumeRequested = null
-        messageClient?.close()
-        messageClient = null
-        superChatLoadJob?.cancel()
-        if (::superChatOverlay.isInitialized) superChatOverlay.release()
-        releaseTouchGestures()
-        seekHintJob?.cancel()
-        debugJob?.cancel()
-        autoFailoverJob?.cancel()
-        autoFailoverInFlight = false
-        autoHideJob?.cancel()
-        upQuickCard.release()
-        resetBufferingOverlayState()
-        binding.playerView.player = null
-        player?.setVideoSurface(null)
-        ijkTextureSurface?.release()
-        ijkTextureSurface = null
-        val releaseStart = SystemClock.elapsedRealtime()
-        player?.release()
-        val releaseCostMs = SystemClock.elapsedRealtime() - releaseStart
-        AppLog.i("LivePlayer", "player:release:done cost=${releaseCostMs}ms")
-        player = null
-        val totalCostMs = SystemClock.elapsedRealtime() - t0
-        AppLog.i("LivePlayer", "activity:onDestroy:beforeSuper cost=${totalCostMs}ms")
-        super.onDestroy()
-    }
-
-    override fun finish() {
-        exitRequested = true
-        transientPlaybackResumeRequested = null
-        autoFailoverJob?.cancel()
-        autoFailoverInFlight = false
-        runCatching { player?.pause() }
-        if (::binding.isInitialized) {
-            binding.playerView.player = null
-        }
-        super.finish()
-        applyCloseTransitionNoAnim()
-    }
-
-    private fun applyRenderForEngine(engine: BlblPlayerEngine, prefs: AppPrefs) {
-        // Reset any previous IJK render state.
-        binding.ijkAspect.visibility = View.GONE
-        binding.ijkContainer.removeAllViews()
-        ijkRenderView = null
-        ijkTextureSurface?.release()
-        ijkTextureSurface = null
-        engine.setVideoSurface(null)
-
-        val exo = (engine as? ExoPlayerEngine)?.exoPlayer
-        if (engine.kind == PlayerEngineKind.ExoPlayer) {
-            binding.playerView.player = exo
-            return
-        }
-
-        // IJK mode: render via our own Surface/Texture.
-        binding.playerView.player = null
-        binding.ijkAspect.visibility = View.VISIBLE
-        binding.ijkAspect.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT)
-        binding.ijkAspect.setAspectRatio(0f)
-
-        val renderView: View =
-            if (prefs.playerRenderViewType == AppPrefs.PLAYER_RENDER_VIEW_TEXTURE_VIEW) {
-                TextureView(this).apply {
-                    isFocusable = false
-                    isFocusableInTouchMode = false
-                    isClickable = false
-                    isLongClickable = false
-                }
-            } else {
-                SurfaceView(this).apply {
-                    isFocusable = false
-                    isFocusableInTouchMode = false
-                    isClickable = false
-                    isLongClickable = false
-                }
-            }
-
-        binding.ijkContainer.addView(
-            renderView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        ijkRenderView = renderView
-
-        when (renderView) {
-            is SurfaceView -> {
-                val callback =
-                    object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            engine.setVideoSurface(holder.surface)
-                        }
-
-                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                            engine.setVideoSurface(holder.surface)
-                        }
-
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            engine.setVideoSurface(null)
-                        }
-                    }
-                renderView.holder.addCallback(callback)
-            }
-
-            is TextureView -> {
-                fun setSurface(surfaceTexture: SurfaceTexture?) {
-                    ijkTextureSurface?.release()
-                    ijkTextureSurface = null
-                    if (surfaceTexture == null) {
-                        engine.setVideoSurface(null)
-                        return
-                    }
-                    val surface = Surface(surfaceTexture)
-                    ijkTextureSurface = surface
-                    engine.setVideoSurface(surface)
-                }
-
-                renderView.surfaceTextureListener =
-                    object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                            setSurface(surface)
-                        }
-
-                        override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
-
-                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                            setSurface(null)
-                            return true
-                        }
-
-                        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
-                    }
-                if (renderView.isAvailable) {
-                    setSurface(renderView.surfaceTexture)
-                }
-            }
-        }
-    }
-
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val keyCode = event.keyCode
-
-        // LivePlayerActivity uses global exit shortcuts (BACK/ESC/B).
-        // When a modal popup is showing, bypass these shortcuts and let the popup consume keys first.
-        val popupHost = PopupHost.peek(this)
-        if (popupHost != null) {
-            if (popupHost.consumeBackLikeKeyEventIfNeeded(event)) {
-                finishOnBackKeyUp = false
-                return true
-            }
-            if (popupHost.hasModalView()) {
-                return super.dispatchKeyEvent(event)
-            }
-        }
-
-        if (event.action == KeyEvent.ACTION_DOWN && isInteractionKey(keyCode)) noteUserInteraction()
-
-        when (val shortcutResult = dispatchLiveCustomShortcutIfNeeded(event)) {
-            PlayerCustomShortcutDispatchResult.NotHandled -> Unit
-            PlayerCustomShortcutDispatchResult.Consumed -> return true
-            is PlayerCustomShortcutDispatchResult.RunDefaultShortPress -> {
-                return dispatchDefaultLiveShortPress(
-                    downEvent = shortcutResult.downEvent,
-                    upEvent = shortcutResult.upEvent,
-                )
-            }
-        }
-
-        return dispatchLiveKeyEventWithoutCustomShortcut(event)
-    }
-
-    private fun dispatchDefaultLiveShortPress(downEvent: KeyEvent, upEvent: KeyEvent): Boolean {
-        return PlayerDefaultShortPressDispatcher.dispatchAndConsume(
-            context = this,
-            downEvent = downEvent,
-            upEvent = upEvent,
-            dispatchDefaultEvent = ::dispatchLiveKeyEventWithoutCustomShortcut,
-        )
-    }
-
-    private fun dispatchLiveKeyEventWithoutCustomShortcut(event: KeyEvent): Boolean {
-        val keyCode = event.keyCode
-        if (event.action == KeyEvent.ACTION_UP) {
-            if (isExitKey(keyCode)) {
-                if (finishOnBackKeyUp) {
-                    finishOnBackKeyUp = false
-                    finish()
-                }
-                return true
-            }
-            return super.dispatchKeyEvent(event)
-        }
-
-        if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
-
-        when (keyCode) {
-            KeyEvent.KEYCODE_MENU,
-            KeyEvent.KEYCODE_SETTINGS,
-            KeyEvent.KEYCODE_INFO,
-            KeyEvent.KEYCODE_GUIDE,
-            -> {
-                if (binding.settingsPanel.visibility == View.VISIBLE) return true
-                setControlsVisible(true)
-                focusLastOsdControlOrFirst()
-                return true
-            }
-
-            KeyEvent.KEYCODE_BACK -> {
-                // handled below (shared exit logic)
-            }
-            KeyEvent.KEYCODE_ESCAPE,
-            KeyEvent.KEYCODE_BUTTON_B,
-            -> {
-                // handled below (shared exit logic)
-            }
-
-            KeyEvent.KEYCODE_DPAD_UP,
-            KeyEvent.KEYCODE_DPAD_DOWN,
-            -> {
-                if (binding.settingsPanel.visibility == View.VISIBLE) return super.dispatchKeyEvent(event)
-                setControlsVisible(true)
-                if (!hasControlsFocus()) {
-                    focusLastOsdControlOrFirst()
-                    return true
-                }
-            }
-
-            KeyEvent.KEYCODE_DPAD_CENTER,
-            KeyEvent.KEYCODE_ENTER,
-            KeyEvent.KEYCODE_NUMPAD_ENTER,
-            -> {
-                if (binding.settingsPanel.visibility != View.VISIBLE && !hasControlsFocus()) {
-                    setControlsVisible(true)
-                    focusLastOsdControlOrFirst()
-                    return true
-                }
-                if (!controlsVisible && binding.settingsPanel.visibility != View.VISIBLE) {
-                    setControlsVisible(true)
-                    focusLastOsdControlOrFirst()
-                    return true
-                }
-            }
-
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_PLAY,
-            KeyEvent.KEYCODE_MEDIA_PAUSE,
-            -> {
-                binding.btnPlayPause.performClick()
-                return true
-            }
-
-            KeyEvent.KEYCODE_DPAD_LEFT,
-            KeyEvent.KEYCODE_DPAD_RIGHT,
-            -> {
-                if (binding.settingsPanel.visibility == View.VISIBLE) return super.dispatchKeyEvent(event)
-                if (!controlsVisible) {
-                    setControlsVisible(true)
-                    // Align with UP/DOWN/CENTER behavior: show OSD and move focus to controls in one press.
-                    focusLastOsdControlOrFirst()
-                    return true
-                }
-                if (!hasControlsFocus()) {
-                    focusLastOsdControlOrFirst()
-                    return true
-                }
-            }
-        }
-        if (isExitKey(keyCode)) {
-            finishOnBackKeyUp = false
-            if (binding.settingsPanel.visibility == View.VISIBLE) {
-                setControlsVisible(true)
-                settingsPanelReturnFocus.restoreAndClear(fallback = binding.btnAdvanced, postOnFail = false)
-                binding.settingsPanel.visibility = View.GONE
-                onTouchOverlayStateChanged()
-                return true
-            }
-            if (controlsVisible) {
-                setControlsVisible(false)
-                return true
-            }
-            finishOnBackKeyUp = doubleBackToExit.shouldExit(enabled = BiliClient.prefs.playerDoubleBackToExit)
-            return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    private fun dispatchLiveCustomShortcutIfNeeded(
-        event: KeyEvent,
-    ): PlayerCustomShortcutDispatchResult<KeyEvent> {
-        return when (event.action) {
-            KeyEvent.ACTION_DOWN -> shortcutPressController.onKeyDown(event.keyCode, event.repeatCount, event)
-            KeyEvent.ACTION_UP -> shortcutPressController.onKeyUp(event.keyCode, event)
-            else -> PlayerCustomShortcutDispatchResult.NotHandled
-        }
-    }
-
-    private fun canDispatchLiveCustomShortcut(): Boolean =
-        PlayerCustomShortcutInputPolicy.canDispatchInLive(
-            hasInteractiveOsd = controlsVisible,
-            hasSettingsPanel = binding.settingsPanel.visibility == View.VISIBLE,
-        )
-
-    private fun clearLiveCustomShortcutPending() {
-        shortcutPressController.clear()
-    }
-
-    private fun shortcutMemoryKey(keyCode: Int, trigger: PlayerCustomShortcutTrigger): Int =
-        if (trigger == PlayerCustomShortcutTrigger.SHORT_PRESS) keyCode else keyCode xor Int.MIN_VALUE
-
-    private fun isLiveCustomShortcutActionSupported(action: PlayerCustomShortcutAction): Boolean =
-        when (action) {
-            PlayerCustomShortcutAction.ShowOsd,
-            PlayerCustomShortcutAction.OpenSettings,
-            PlayerCustomShortcutAction.TogglePlayPause,
-            PlayerCustomShortcutAction.ToggleDanmaku,
-            is PlayerCustomShortcutAction.SetDanmakuOpacity,
-            is PlayerCustomShortcutAction.SetDanmakuTextSize,
-            is PlayerCustomShortcutAction.SetDanmakuSpeed,
-            is PlayerCustomShortcutAction.SetDanmakuArea,
-            PlayerCustomShortcutAction.ToggleDebugOverlay,
-            -> true
-
-            else -> false
-        }
-
-    private fun applyLiveCustomShortcut(keyCode: Int, action: PlayerCustomShortcutAction): Boolean {
-        when (action) {
-            PlayerCustomShortcutAction.ShowOsd -> {
-                noteUserInteraction()
-                setControlsVisible(true)
-                focusLastOsdControlOrFirst()
-                return true
-            }
-
-            PlayerCustomShortcutAction.OpenSettings -> {
-                noteUserInteraction()
-                setControlsVisible(true)
-                if (this.binding.settingsPanel.visibility != View.VISIBLE) {
-                    settingsPanelReturnFocus.capture(currentFocus)
-                    this.binding.settingsPanel.visibility = View.VISIBLE
-                    onTouchOverlayStateChanged()
-                }
-                focusSettingsPanel()
-                return true
-            }
-
-            PlayerCustomShortcutAction.TogglePlayPause -> {
-                noteUserInteraction()
-                val engine = player ?: return true
-                val willPlay = !engine.isPlaying
-                if (willPlay) engine.play() else engine.pause()
-                showSeekHint(if (willPlay) "æ’­æ”¾" else "æš‚åœ")
-                return true
-            }
-
-            PlayerCustomShortcutAction.ToggleDanmaku -> {
-                noteUserInteraction()
-                session = session.copy(danmaku = session.danmaku.copy(enabled = !session.danmaku.enabled))
-                this.binding.danmakuView.invalidate()
-                superChatOverlay.setEnabled(session.danmaku.enabled)
-                updateDanmakuButton()
-                val state = if (session.danmaku.enabled) "å¼€" else "å…³"
-                showShortcutHint("å¼¹å¹•ï¼š$state")
-                return true
-            }
-
-            is PlayerCustomShortcutAction.SetDanmakuOpacity -> {
-                noteUserInteraction()
-                val target = action.opacity.takeIf { it.isFinite() }?.coerceIn(0.05f, 1.0f) ?: session.danmaku.opacity
-                val current = session.danmaku.opacity
-                val next =
-                    if (sameFloat(current, target)) {
-                        shortcutPrevDanmakuOpacityByKey[keyCode] ?: target
-                    } else {
-                        shortcutPrevDanmakuOpacityByKey[keyCode] = current
-                        target
-                    }
-                session = session.copy(danmaku = session.danmaku.copy(opacity = next))
-                this.binding.danmakuView.invalidate()
-                showShortcutHint("å¼¹å¹•é€æ˜åº¦ï¼š${String.format(Locale.US, "%.2f", next)}")
-                return true
-            }
-
-            is PlayerCustomShortcutAction.SetDanmakuTextSize -> {
-                noteUserInteraction()
-                val target = action.textSizeSp.takeIf { it.isFinite() }?.coerceIn(10f, 60f) ?: session.danmaku.textSizeSp
-                val current = session.danmaku.textSizeSp
-                val next =
-                    if (sameFloat(current, target)) {
-                        shortcutPrevDanmakuTextSizeByKey[keyCode] ?: target
-                    } else {
-                        shortcutPrevDanmakuTextSizeByKey[keyCode] = current
-                        target
-                    }
-                session = session.copy(danmaku = session.danmaku.copy(textSizeSp = next))
-                this.binding.danmakuView.invalidate()
-                showShortcutHint("å¼¹å¹•å¤§å°ï¼š${next.toInt()}")
-                return true
-            }
-
-            is PlayerCustomShortcutAction.SetDanmakuSpeed -> {
-                noteUserInteraction()
-                val target = action.speedLevel.coerceIn(1, 10)
-                val current = session.danmaku.speedLevel
-                val next =
-                    if (current == target) {
-                        shortcutPrevDanmakuSpeedLevelByKey[keyCode] ?: target
-                    } else {
-                        shortcutPrevDanmakuSpeedLevelByKey[keyCode] = current
-                        target
-                    }
-                session = session.copy(danmaku = session.danmaku.copy(speedLevel = next))
-                this.binding.danmakuView.invalidate()
-                showShortcutHint("å¼¹å¹•é€Ÿåº¦ï¼š$next")
-                return true
-            }
-
-            is PlayerCustomShortcutAction.SetDanmakuArea -> {
-                noteUserInteraction()
-                val target = action.area.takeIf { it.isFinite() }?.let(AppPrefs::normalizeLegacyDanmakuAreaCompat) ?: session.danmaku.area
-                val current = session.danmaku.area
-                val next =
-                    if (sameFloat(current, target)) {
-                        shortcutPrevDanmakuAreaByKey[keyCode] ?: target
-                    } else {
-                        shortcutPrevDanmakuAreaByKey[keyCode] = current
-                        target
-                    }
-                session = session.copy(danmaku = session.danmaku.copy(area = next))
-                this.binding.danmakuView.invalidate()
-                showShortcutHint("å¼¹å¹•åŒºåŸŸï¼š${areaText(next)}")
-                return true
-            }
-
-            PlayerCustomShortcutAction.ToggleDebugOverlay -> {
-                noteUserInteraction()
-                session = session.copy(debugEnabled = !session.debugEnabled)
-                updateDebugOverlay()
-                refreshSettings()
-                val state = if (session.debugEnabled) "å¼€" else "å…³"
-                showShortcutHint("è°ƒè¯•ä¿¡æ¯ï¼š$state")
-                return true
-            }
-
-            else -> return false
-        }
-    }
-
-    private fun showShortcutHint(text: String) {
-        if (!controlsVisible) setControlsVisible(true)
-        showSeekHint(text, hold = false)
-    }
-
-    private fun showSeekHint(text: String, hold: Boolean = false) {
-        binding.tvSeekHint.text = text
-        binding.tvSeekHint.visibility = View.VISIBLE
-        seekHintJob?.cancel()
-        if (!hold) scheduleHideSeekHint()
-    }
-
-    private fun scheduleHideSeekHint() {
-        seekHintJob?.cancel()
-        seekHintJob =
-            lifecycleScope.launch {
-                delay(SEEK_HINT_HIDE_DELAY_MS)
-                binding.tvSeekHint.visibility = View.GONE
-            }
-    }
-
-    private fun sameFloat(a: Float, b: Float): Boolean {
-        if (!a.isFinite() || !b.isFinite()) return false
-        return kotlin.math.abs(a - b) < 0.0001f
-    }
-
-    private fun setupSettingsPanel() {
-        val settingsAdapter =
-            PlayerSettingsAdapter { item ->
-                when (item.key) {
-                    LivePlayerSettingKeys.QUALITY -> showQualityDialog()
-                    LivePlayerSettingKeys.LINE -> showLineDialog()
-                    LivePlayerSettingKeys.HIGH_BITRATE -> toggleLiveHighBitrate()
-                    LivePlayerSettingKeys.AUDIO_BALANCE -> showAudioBalanceDialog()
-                    LivePlayerSettingKeys.PLAYER_ENGINE -> showPlayerEngineDialog()
-                    LivePlayerSettingKeys.DEBUG_INFO -> {
-                        session = session.copy(debugEnabled = !session.debugEnabled)
-                        updateDebugOverlay()
-                        refreshSettings()
-                    }
-
-                    else -> AppToast.show(this, "æš‚æœªå®ç°ï¼š${item.title}")
-                }
-            }
-        binding.recyclerSettings.adapter = settingsAdapter
-        binding.recyclerSettings.layoutManager = androidx.recyclerview.widget.LinearLayoutManager(this)
-        binding.recyclerSettings.itemAnimator = null
-        binding.recyclerSettings.addOnChildAttachStateChangeListener(
-            object : androidx.recyclerview.widget.RecyclerView.OnChildAttachStateChangeListener {
-                override fun onChildViewAttachedToWindow(view: View) {
-                    view.setOnKeyListener { v, keyCode, event ->
-                        if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-                        val holder = binding.recyclerSettings.findContainingViewHolder(v) ?: return@setOnKeyListener false
-                        val pos =
-                            holder.bindingAdapterPosition.takeIf { it != androidx.recyclerview.widget.RecyclerView.NO_POSITION }
-                                ?: return@setOnKeyListener false
-
-                        when (keyCode) {
-                            KeyEvent.KEYCODE_DPAD_UP -> {
-                                if (pos == 0 && !binding.recyclerSettings.canScrollVertically(-1)) return@setOnKeyListener true
-                                false
-                            }
-
-                            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                                val last = (binding.recyclerSettings.adapter?.itemCount ?: 0) - 1
-                                if (pos == last && !binding.recyclerSettings.canScrollVertically(1)) return@setOnKeyListener true
-                                false
-                            }
-
-                            else -> false
-                        }
-                    }
-                }
-
-                override fun onChildViewDetachedFromWindow(view: View) {
-                    view.setOnKeyListener(null)
-                }
-            },
-        )
-        refreshSettings()
-        updateDebugOverlay()
-    }
-
-    private fun showAudioBalanceDialog() {
-        val prefs = BiliClient.prefs
-        val options = AudioBalanceLevel.ordered
-        val labels = options.map { it.label }
-        val current = AudioBalanceLevel.fromPrefValue(prefs.playerAudioBalanceLevel)
-        val checked = options.indexOf(current).takeIf { it >= 0 } ?: 0
-
-        AppPopup.singleChoice(
-            context = this,
-            title = "éŸ³é¢‘å¹³è¡¡",
-            items = labels,
-            checkedIndex = checked,
-        ) { which, _ ->
-            val picked = options.getOrNull(which) ?: AudioBalanceLevel.Off
-            prefs.playerAudioBalanceLevel = picked.prefValue
-            val engine = player
-            if (engine is ExoPlayerEngine) {
-                engine.setAudioBalanceLevel(picked)
-                AppToast.show(this, "éŸ³é¢‘å¹³è¡¡ï¼š${picked.label}")
-            } else {
-                AppToast.show(this, "å½“å‰æ’­æ”¾å™¨å†…æ ¸ä¸æ”¯æŒéŸ³é¢‘å¹³è¡¡")
-            }
-            refreshSettings()
-        }
-    }
-
-    private fun refreshSettings() {
-        val prefs = BiliClient.prefs
-        val p = lastPlay
-        val qn = session.targetQn.takeIf { it > 0 } ?: p?.currentQn ?: LIVE_QN_ORIGINAL
-        val qLabel = liveQnLabel(qn, p)
-        val lineLabel =
-            p?.lines
-                ?.getOrNull((session.lineOrder - 1).coerceAtLeast(0))
-                ?.let { "çº¿è·¯ ${it.order}" }
-                ?: "è‡ªåŠ¨"
-        val engineLabel =
-            when (player?.kind ?: session.engineKind) {
-                PlayerEngineKind.IjkPlayer -> "IjkPlayer"
-                PlayerEngineKind.ExoPlayer -> "ExoPlayer"
-            }
-        val balanceLabel = AudioBalanceLevel.fromPrefValue(prefs.playerAudioBalanceLevel).label
-        val list =
-            listOf(
-                PlayerSettingsAdapter.SettingItem(key = LivePlayerSettingKeys.QUALITY, title = "æ¸…æ™°åº¦", subtitle = qLabel),
-                PlayerSettingsAdapter.SettingItem(key = LivePlayerSettingKeys.LINE, title = "çº¿è·¯é€‰æ‹©", subtitle = lineLabel),
-                PlayerSettingsAdapter.SettingItem(
-                    key = LivePlayerSettingKeys.HIGH_BITRATE,
-                    title = "æé«˜ç›´æ’­ç ç‡",
-                    subtitle = if (session.highBitrateEnabled) "å¼€" else "å…³",
-                ),
-                PlayerSettingsAdapter.SettingItem(key = LivePlayerSettingKeys.AUDIO_BALANCE, title = "éŸ³é¢‘å¹³è¡¡", subtitle = balanceLabel),
-                PlayerSettingsAdapter.SettingItem(key = LivePlayerSettingKeys.PLAYER_ENGINE, title = "æ’­æ”¾å™¨å†…æ ¸", subtitle = engineLabel),
-                PlayerSettingsAdapter.SettingItem(key = LivePlayerSettingKeys.DEBUG_INFO, title = "è°ƒè¯•ä¿¡æ¯", subtitle = if (session.debugEnabled) "å¼€" else "å…³"),
-            )
-        (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.submit(list)
-    }
-
-    private fun toggleLiveHighBitrate() {
-        val enabled = !session.highBitrateEnabled
-        session = session.copy(highBitrateEnabled = enabled, lineOrder = 1, originFailCount = 0)
-        resetPlaybackRecoveryState()
-        refreshSettings()
-        AppToast.show(this, "æé«˜ç›´æ’­ç ç‡ï¼š${if (enabled) "å¼€" else "å…³"}")
-        lifecycleScope.launch { loadAndPlay(initial = false) }
-    }
-
-    private fun resetPlaybackRecoveryState() {
-        autoFailoverJob?.cancel()
-        autoFailoverJob = null
-        autoFailoverWindowStartAtMs = 0L
-        autoFailoverSwitchCount = 0
-        autoFailoverLastSwitchAtMs = 0L
-        autoFailoverInFlight = false
-        behindLiveWindowWindowStartAtMs = 0L
-        behindLiveWindowRecoverCount = 0
-        behindLiveWindowLastRecoverAtMs = 0L
-    }
-
-    private fun showPlayerEngineDialog() {
-        val currentKind = player?.kind ?: session.engineKind
-        val items = listOf("ExoPlayer", "IjkPlayer")
-        val checked = if (currentKind == PlayerEngineKind.IjkPlayer) 1 else 0
-        AppPopup.singleChoice(
-            context = this,
-            title = "æ’­æ”¾å™¨å†…æ ¸",
-            items = items,
-            checkedIndex = checked,
-        ) { which, _ ->
-            val picked = if (which == 1) PlayerEngineKind.IjkPlayer else PlayerEngineKind.ExoPlayer
-            if (picked == currentKind) return@singleChoice
-            fun doSwitch() {
-                val sessionJson = session.copy(engineKind = picked).toEngineSwitchJsonString()
-                val restart =
-                    Intent(this, LivePlayerActivity::class.java).apply {
-                        putExtra(EXTRA_ROOM_ID, roomId)
-                        putExtra(EXTRA_TITLE, roomTitle)
-                        putExtra(EXTRA_UNAME, roomUname)
-                        putExtra(EXTRA_ENGINE_SWITCH_SESSION_JSON, sessionJson)
-                    }
-                startActivity(restart)
-                finish()
-            }
-
-            if (picked == PlayerEngineKind.IjkPlayer) {
-                IjkPlayerPluginUi.ensureInstalled(this) {
-                    doSwitch()
-                }
-            } else {
-                doSwitch()
-            }
-        }
-    }
-
-    private fun toggleControls() {
-        if (isTouchLocked()) return
-        val willShow = !controlsVisible
-        if (!willShow) binding.settingsPanel.visibility = View.GONE
-        setControlsVisible(willShow)
-    }
-
-    private fun setControlsVisible(visible: Boolean) {
-        val hadControlsFocus = hasControlsFocus()
-        val nextControlsVisible = visible && !isTouchLocked()
-        val show = nextControlsVisible || binding.settingsPanel.visibility == View.VISIBLE
-        if (!show && controlsVisible) rememberOsdFocusBeforeHide()
-        controlsVisible = nextControlsVisible
-        binding.topBar.visibility = if (show) View.VISIBLE else View.GONE
-        binding.bottomBar.visibility = if (show) View.VISIBLE else View.GONE
-        upQuickCard.updateUi()
-        if (!show && hadControlsFocus) binding.root.requestFocus()
-
-        onTouchOverlayStateChanged()
-        restartAutoHideTimer()
-    }
-
-    private fun restartAutoHideTimer() {
-        autoHideJob?.cancel()
-        if (isTouchLocked()) return
-        if (!controlsVisible) return
-        if (binding.settingsPanel.visibility == View.VISIBLE) return
-        val token = lastInteractionAtMs
-        autoHideJob =
-            lifecycleScope.launch {
-                delay(AUTO_HIDE_MS)
-                if (token != lastInteractionAtMs) return@launch
-                if (binding.settingsPanel.visibility == View.VISIBLE) return@launch
-                if (controlsVisible) setControlsVisible(false)
-            }
-    }
-
-    private fun rememberOsdFocusBeforeHide() {
-        val focused = currentFocus ?: return
-        val focusIsInOsd =
-            binding.topBar.hasFocus() ||
-                binding.cardUpQuick.hasFocus() ||
-                binding.bottomBar.hasFocus()
-        if (focusIsInOsd) osdFocusReturn.capture(focused)
-    }
-
-    private fun focusLastOsdControlOrFirst() {
-        binding.root.post {
-            if (!osdFocusReturn.restoreAndClear(postOnFail = false)) focusFirstControl()
-        }
-    }
-
-    private fun focusFirstControl(): Boolean {
-        return requestFocusControlNow(binding.btnPlayPause) || requestFocusControlNow(binding.btnBack)
-    }
-
-    private fun requestFocusControlNow(view: View?): Boolean {
-        val target = view ?: return false
-        if (!target.isShown) return false
-        if (!target.isEnabled) return false
-        if (!target.isFocusable) return false
-        return target.requestFocus()
-    }
-
-    private fun focusAdvancedControl(): Boolean {
-        return binding.btnAdvanced.requestFocus()
-    }
-
-    private fun focusSettingsPanel() {
-        binding.recyclerSettings.post {
-            val child = binding.recyclerSettings.getChildAt(0)
-            if (child != null) {
-                child.requestFocus()
-                return@post
-            }
-
-            binding.recyclerSettings.scrollToPosition(0)
-            binding.recyclerSettings.post {
-                val first = binding.recyclerSettings.getChildAt(0)
-                (first ?: binding.recyclerSettings).requestFocus()
-            }
-        }
-    }
-
-    private fun hasControlsFocus(): Boolean {
-        if (binding.settingsPanel.visibility == View.VISIBLE) return true
-        return binding.topBar.hasFocus() ||
-            binding.cardUpQuick.hasFocus() ||
-            binding.bottomBar.hasFocus()
-    }
-
-    private fun initTouchGestures() {
-        if (!BiliClient.prefs.playerTouchGesturesEnabled) {
-            releaseTouchGestures()
-            return
-        }
-        if (touchController != null) return
-        touchController =
-            PlayerTouchController(createLiveTouchHost(), requirePlayerTouchOverlayBinding(binding)).also { controller ->
-                controller.install()
-            }
-    }
-
-    private fun releaseTouchGestures() {
-        touchController?.release()
-        touchController = null
-    }
-
-    private fun isTouchLocked(): Boolean = touchController?.isTouchLocked() == true
-
-    private fun onTouchOverlayStateChanged() {
-        touchController?.onControlsStateChanged()
-    }
-
-    private fun createLiveTouchHost(): PlayerTouchGestureHost {
-        return object : PlayerTouchGestureHost {
-            override val activity: android.app.Activity
-                get() = this@LivePlayerActivity
-            override val binding: ActivityPlayerBinding
-                get() = this@LivePlayerActivity.binding
-            override val lifecycleScope: LifecycleCoroutineScope
-                get() = this@LivePlayerActivity.lifecycleScope
-            override val player: BlblPlayerEngine?
-                get() = this@LivePlayerActivity.player
-            override val controlsVisibleForTouch: Boolean
-                get() = controlsVisible
-            override val isSidePanelVisible: Boolean
-                get() = this@LivePlayerActivity.binding.settingsPanel.visibility == View.VISIBLE
-            override val isBottomCardPanelVisible: Boolean = false
-            override val isCommentImageViewerVisible: Boolean = false
-
-            override fun setControlsVisibleFromTouch(visible: Boolean) {
-                setControlsVisible(visible)
-            }
-
-            override fun closeSidePanelFromTouch(): Boolean {
-                if (this@LivePlayerActivity.binding.settingsPanel.visibility != View.VISIBLE) return false
-                setControlsVisible(true)
-                settingsPanelReturnFocus.restoreAndClear(fallback = this@LivePlayerActivity.binding.btnAdvanced, postOnFail = false)
-                this@LivePlayerActivity.binding.settingsPanel.visibility = View.GONE
-                onTouchOverlayStateChanged()
-                return true
-            }
-
-            override fun togglePlayPauseFromTouch() {
-                val engine = player ?: return
-                val willPlay = !engine.isPlaying
-                if (willPlay) engine.play() else engine.pause()
-                showSeekHint(if (willPlay) "æ’­æ”¾" else "æš‚åœ", hold = false)
-            }
-
-            override fun noteUserInteractionFromTouch() {
-                noteUserInteraction()
-            }
-
-            override fun showTouchHint(text: String, hold: Boolean) {
-                showSeekHint(text, hold)
-            }
-
-            override fun scheduleHideTouchHint() {
-                scheduleHideSeekHint()
-            }
-        }
-    }
-
-    private fun noteUserInteraction() {
-        lastInteractionAtMs = SystemClock.uptimeMillis()
-        restartAutoHideTimer()
-    }
-
-    private fun isInteractionKey(keyCode: Int): Boolean {
-        return when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_UP,
-            KeyEvent.KEYCODE_DPAD_DOWN,
-            KeyEvent.KEYCODE_DPAD_LEFT,
-            KeyEvent.KEYCODE_DPAD_RIGHT,
-            KeyEvent.KEYCODE_DPAD_CENTER,
-            KeyEvent.KEYCODE_ENTER,
-            KeyEvent.KEYCODE_NUMPAD_ENTER,
-            KeyEvent.KEYCODE_SPACE,
-            KeyEvent.KEYCODE_BACK,
-            KeyEvent.KEYCODE_ESCAPE,
-            KeyEvent.KEYCODE_BUTTON_B,
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_PLAY,
-            KeyEvent.KEYCODE_MEDIA_PAUSE,
-            KeyEvent.KEYCODE_MENU,
-            KeyEvent.KEYCODE_SETTINGS,
-            KeyEvent.KEYCODE_INFO,
-            KeyEvent.KEYCODE_GUIDE,
-            -> true
-            else -> false
-        }
-    }
-
-    private fun isExitKey(keyCode: Int): Boolean {
-        return when (keyCode) {
-            KeyEvent.KEYCODE_BACK,
-            KeyEvent.KEYCODE_ESCAPE, // some TV remotes map â€œExitâ€ to ESC
-            KeyEvent.KEYCODE_BUTTON_B, // gamepad B
-            -> true
-            else -> false
-        }
-    }
-
-    private fun isPlayerTeardownInProgress(): Boolean {
-        return exitRequested || isFinishing || isDestroyed
-    }
-
-    private fun shouldSuppressPlayerError(error: Throwable): Boolean {
-        if (!isPlayerTeardownInProgress()) return false
-        val playbackException = error as? PlaybackException
-        val errorLabel = playbackException?.errorCodeName ?: (error.message ?: error::class.java.simpleName)
-        AppLog.i(
-            "LivePlayer",
-            "ignorePlayerError teardown=1 finishing=${if (isFinishing) 1 else 0} destroyed=${if (isDestroyed) 1 else 0} " +
-                "exitRequested=${if (exitRequested) 1 else 0} type=$errorLabel",
-        )
-        return true
-    }
-
-    private fun shouldAutoFailoverOnError(error: PlaybackException): Boolean {
-        // Limit to errors where switching CDN host (or resetting live edge) is likely to help.
-        return when (error.errorCode) {
-            PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
-            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-            -> true
-            else -> false
-        }
-    }
-
-    private fun tryRecoverBehindLiveWindow(error: PlaybackException): Boolean {
-        if (error.errorCode != PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) return false
-        if (isFinishing || isDestroyed) return false
-        if (autoFailoverInFlight) return false
-
-        // BehindLiveWindowException is a timeline/window issue (not necessarily a bad url).
-        // Prefer self-heal by jumping back to the default live position before we start switching lines.
-        val engine = (player as? ExoPlayerEngine) ?: return false
-        val exo = engine.exoPlayer
-
-        val nowMs = SystemClock.elapsedRealtime()
-        if (behindLiveWindowWindowStartAtMs <= 0L || nowMs - behindLiveWindowWindowStartAtMs > BEHIND_LIVE_WINDOW_RECOVER_WINDOW_MS) {
-            behindLiveWindowWindowStartAtMs = nowMs
-            behindLiveWindowRecoverCount = 0
-        }
-        if (nowMs - behindLiveWindowLastRecoverAtMs < BEHIND_LIVE_WINDOW_RECOVER_MIN_INTERVAL_MS) return false
-        if (behindLiveWindowRecoverCount >= BEHIND_LIVE_WINDOW_MAX_RECOVERS) return false
-
-        behindLiveWindowRecoverCount += 1
-        behindLiveWindowLastRecoverAtMs = nowMs
-        val recoverCount = behindLiveWindowRecoverCount
-        AppLog.w("LivePlayer", "behindLiveWindow recover #$recoverCount")
-
-        if (recoverCount <= 1) {
-            runCatching { exo.seekToDefaultPosition() }
-            exo.prepare()
-            exo.playWhenReady = true
-            return true
-        }
-
-        val currentIndex = (session.lineOrder - 1).coerceAtLeast(0)
-        val url =
-            lastPlay?.lines?.getOrNull(currentIndex)?.url
-                ?: exo.currentMediaItem?.localConfiguration?.uri?.toString()
-        if (url.isNullOrBlank()) return false
-
-        runCatching { exo.stop() }
-        runCatching { engine.setSource(PlaybackSource.Live(url = url)) }
-        exo.prepare()
-        exo.playWhenReady = true
-        return true
-    }
-
-    private fun isSignedLiveUrl(url: String): Boolean {
-        val u = url.trim()
-        // Signed urls always carry query params like expires/sign/trid...
-        // Origin urls are normalized to a clean path (no query).
-        return u.contains('?')
-    }
-
-    private fun tryAutoFailoverOnError(error: Throwable): Boolean {
-        if (isFinishing || isDestroyed) return false
-        if (autoFailoverInFlight) return false
-
-        val play = lastPlay ?: return false
-        val lines = play.lines
-        if (lines.size <= 1) return false
-
-        val currentIndex = (session.lineOrder - 1).coerceIn(0, lines.lastIndex)
-
-        val signedStartIndex =
-            lines.indexOfFirst { isSignedLiveUrl(it.url) }.let { idx ->
-                if (idx < 0) lines.size else idx.coerceIn(0, lines.size)
-            }
-        val originCount = signedStartIndex
-        val signedCount = (lines.size - signedStartIndex).coerceAtLeast(0)
-        val hasOrigin = originCount > 0
-        val hasSigned = signedCount > 0
-
-        // Decide whether we should auto failover for this error:
-        // - For ExoPlayer errors, only on IO/network failures.
-        // - For other engines (Ijk), we only auto-switch while trying origin urls.
-        val shouldFailover =
-            when (error) {
-                is PlaybackException -> shouldAutoFailoverOnError(error)
-                else ->
-                    // Keep it conservative to avoid endless loops on non-network errors.
-                    hasSigned && hasOrigin && currentIndex < signedStartIndex
-            }
-        if (!shouldFailover) return false
-
-        val nowMs = SystemClock.elapsedRealtime()
-        if (autoFailoverWindowStartAtMs <= 0L || nowMs - autoFailoverWindowStartAtMs > AUTO_FAILOVER_WINDOW_MS) {
-            autoFailoverWindowStartAtMs = nowMs
-            autoFailoverSwitchCount = 0
-        }
-        if (nowMs - autoFailoverLastSwitchAtMs < AUTO_FAILOVER_MIN_INTERVAL_MS) return false
-
-        // Avoid endless loops if the room is not playable (region/permission/not live).
-        val maxSwitches = (lines.size - 1).coerceIn(1, AUTO_FAILOVER_MAX_SWITCHES)
-        if (autoFailoverSwitchCount >= maxSwitches) return false
-
-        val inSigned = currentIndex >= signedStartIndex
-        val preferSigned = session.originFailCount >= ORIGIN_FAIL_BEFORE_SIGNED
-        val phaseSigned = inSigned || !hasOrigin || (preferSigned && hasSigned)
-
-        val nextIndex =
-            if (!phaseSigned) {
-                // Origin phase: count failures; once we hit threshold (or exhaust origin), switch to signed.
-                if (originCount <= 1) {
-                    if (!hasSigned) return false
-                    signedStartIndex
-                } else {
-                val nextOriginIndex = currentIndex + 1
-                val reachEnd = nextOriginIndex >= originCount
-                val switchToSigned =
-                    hasSigned &&
-                        (session.originFailCount + 1 >= ORIGIN_FAIL_BEFORE_SIGNED || reachEnd)
-                when {
-                    switchToSigned -> signedStartIndex
-                    nextOriginIndex in 0 until originCount -> nextOriginIndex
-                    else -> 0
-                }
-                }
-            } else {
-                // Signed phase: only rotate inside signed urls.
-                if (!hasSigned) return false
-                if (currentIndex < signedStartIndex) {
-                    signedStartIndex
-                } else {
-                    if (signedCount <= 1) return false
-                    val nextSignedIndex = currentIndex + 1
-                    if (nextSignedIndex < lines.size) nextSignedIndex else signedStartIndex
-                }
-            }
-        if (nextIndex == currentIndex) return false
-
-        val fromOrder = lines[currentIndex].order
-        val toOrder = lines[nextIndex].order
-        val errorLabel =
-            when (error) {
-                is PlaybackException -> error.errorCodeName
-                else -> error::class.java.simpleName
-            }
-        AppLog.w("LivePlayer", "autoFailover error=$errorLabel line=$fromOrder -> $toOrder")
-
-        autoFailoverSwitchCount += 1
-        autoFailoverLastSwitchAtMs = nowMs
-        autoFailoverInFlight = true
-        autoFailoverJob?.cancel()
-
-        // Stop current load attempts to avoid duplicate error callbacks while we are switching.
-        runCatching { player?.stop() }
-
-        session =
-            if (!phaseSigned) {
-                val nextFail = (session.originFailCount + 1).coerceAtLeast(0)
-                val switchedToSigned = nextIndex >= signedStartIndex && hasSigned
-                session.copy(
-                    lineOrder = nextIndex + 1,
-                    originFailCount = if (switchedToSigned) ORIGIN_FAIL_BEFORE_SIGNED else nextFail,
-                )
-            } else {
-                session.copy(lineOrder = nextIndex + 1)
-            }
-        refreshSettings()
-        AppToast.show(this, "çº¿è·¯ $fromOrder å¤±è´¥ï¼Œå°è¯•çº¿è·¯ $toOrder")
-
-        autoFailoverJob =
-            lifecycleScope.launch {
-                try {
-                    loadAndPlay(initial = false)
-                } finally {
-                    autoFailoverInFlight = false
-                }
-            }
-        return true
-    }
-
-    private suspend fun loadAndPlay(initial: Boolean) {
-        val engine = player ?: return
-        try {
-            val info =
-                if (site.isNative) BiliApi.liveRoomInfo(roomId) else MultiLiveApi.roomInfo(site, roomId)
-            realRoomId = info.roomId
-            presenterUid = info.uid
-            lastLiveStatus = info.liveStatus
-            updateLiveUpQuickCardOwner(info)
-
-            val title = info.title.ifBlank { roomTitle }
-            binding.tvTitle.text =
-                buildString {
-                    append(title.ifBlank { "ç›´æ’­é—´ $realRoomId" })
-                    if (roomUname.isNotBlank()) append(" Â· ").append(roomUname)
-                }
-
-            val qn = session.targetQn.takeIf { it > 0 } ?: MultiLiveApi.defaultQualityId(site)
-            val play =
-                if (site.isNative) {
-                    BiliApi.livePlayUrl(realRoomId, qn, highBitrateEnabled = session.highBitrateEnabled)
-                } else {
-                    MultiLiveApi.playUrl(site, realRoomId, qn, highBitrateEnabled = session.highBitrateEnabled)
-                }
-            lastPlay = play
-            if (play.lines.isNotEmpty()) {
-                // If saved lineOrder becomes out of range (API may return fewer lines), fall back to line 1.
-                val safeLineOrder = session.lineOrder.takeIf { it in 1..play.lines.size } ?: 1
-                if (safeLineOrder != session.lineOrder) session = session.copy(lineOrder = safeLineOrder)
-                if (site.isNative && session.originFailCount >= ORIGIN_FAIL_BEFORE_SIGNED) {
-                    val signedStartIndex =
-                        play.lines.indexOfFirst { isSignedLiveUrl(it.url) }.let { idx ->
-                            if (idx < 0) play.lines.size else idx.coerceIn(0, play.lines.size)
-                        }
-                    val signedStartOrder = signedStartIndex + 1
-                    // Keep current signed selection when possible; otherwise jump to the first signed url.
-                    if (signedStartIndex in play.lines.indices && session.lineOrder < signedStartOrder) {
-                        session = session.copy(lineOrder = signedStartOrder)
-                    }
-                }
-            }
-            refreshSettings()
-
-            val pickedLine =
-                play.lines.getOrNull((session.lineOrder - 1).coerceAtLeast(0))
-                    ?: play.lines.firstOrNull()
-            if (pickedLine == null) error("No playable live url")
-
-            debug.reset()
-            debug.cdnHost = runCatching { Uri.parse(pickedLine.url).host?.lowercase(Locale.US) }.getOrNull()
-            liveHlsDebugInfo = null
-            engine.setSource(PlaybackSource.Live(url = pickedLine.url))
-            engine.prepare()
-            engine.playWhenReady = true
-            if (site.isNative) reportLiveRoomEntry(realRoomId)
-
-            if (initial) {
-                connectDanmaku()
-                if (site.isNative) {
-                    startTemporarySuperChatPreview()
-                    loadInitialSuperChats(realRoomId)
-                }
-            }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            resetBufferingOverlayState()
-            AppLog.e("LivePlayer", "loadAndPlay failed", t)
-            val e = t as? BiliApiException
-            val msg =
-                e?.let { "B ç«™è¿”å›ï¼š${it.apiCode} / ${it.apiMessage}" }
-                    ?: (t.message ?: "æœªçŸ¥é”™è¯¯")
-            AppToast.showLong(this, if (site.isNative) msg else "${site.displayName}ï¼š$msg")
-        }
-    }
-
-    private fun recordBufferingTransferBytes(bytes: Long) {
-        bufferingOverlayController.recordTransferBytes(bytes)
-    }
-
-    private fun resetBufferingOverlayState() {
-        bufferingOverlayController.reset()
-    }
-
-    private fun showBufferingOverlay(resetSpeedSample: Boolean = true) {
-        bufferingOverlayController.onBufferingStarted(resetSpeedSample = resetSpeedSample)
-    }
-
-    private fun connectDanmaku() {
-        messageClient?.close()
-        messageClient = null
-        val rid = realRoomId.takeIf { it > 0 } ?: return
-        AppLog.i("LiveDanmaku", "connect site=${site.key} room=$rid")
-
-        messageClient =
-            when (site) {
-                LiveSite.DOUYU ->
-                    DouyuDanmakuClient(
-                        roomId = rid,
-                        onDanmaku = { ev ->
-                            runOnUiThread(
-                                Runnable {
-                                    appendLiveDanmakuEvent(ev)
-                                },
-                            )
-                        },
-                        onSuperChat = { ev ->
-                            runOnUiThread(
-                                Runnable {
-                                    superChatOverlay.submit(ev)
-                                },
-                            )
-                        },
-                        onSuperChatDelete = { ids ->
-                            runOnUiThread(
-                                Runnable {
-                                    superChatOverlay.delete(ids)
-                                },
-                            )
-                        },
-                        onStatus = { msg ->
-                            runOnUiThread(
-                                Runnable {
-                                    AppLog.d("LiveWs", msg)
-                                },
-                            )
-                        },
-                    )
-
-                LiveSite.HUYA ->
-                    HuyaDanmakuClient(
-                        roomId = rid,
-                        presenterUid = presenterUid,
-                        onDanmaku = { ev ->
-                            runOnUiThread(
-                                Runnable {
-                                    appendLiveDanmakuEvent(ev)
-                                },
-                            )
-                        },
-                        onSuperChat = { ev ->
-                            runOnUiThread(
-                                Runnable {
-                                    superChatOverlay.submit(ev)
-                                },
-                            )
-                        },
-                        onSuperChatDelete = { ids ->
-                            runOnUiThread(
-                                Runnable {
-                                    superChatOverlay.delete(ids)
-                                },
-                            )
-                        },
-                        onStatus = { msg ->
-                            runOnUiThread(
-                                Runnable {
-                                    AppLog.d("LiveWs", msg)
-                                },
-                            )
-                        },
-                    )
-
-                LiveSite.BILIBILI ->
-                    LiveMessageClient(
-                        roomId = rid,
-                        onDanmaku = { ev ->
-                            runOnUiThread(
-                                Runnable {
-                                    appendLiveDanmakuEvent(ev)
-                                },
-                            )
-                        },
-                        onSuperChat = { ev ->
-                            runOnUiThread(
-                                Runnable {
-                                    superChatOverlay.submit(ev)
-                                },
-                            )
-                        },
-                        onSuperChatDelete = { ids ->
-                            runOnUiThread(
-                                Runnable {
-                                    superChatOverlay.delete(ids)
-                                },
-                            )
-                        },
-                        onStatus = { msg ->
-                            runOnUiThread(
-                                Runnable {
-                                    AppLog.d("LiveWs", msg)
-                                },
-                            )
-                        },
-                    )
-            }
-
-        lifecycleScope.launch {
-            runCatching { messageClient?.connect() }
-                .onFailure { AppLog.w("LiveWs", "connect failed", it) }
-        }
-    }
-
-    private fun liveDanmakuPositionMs(): Long {
-        val base = liveDanmakuBaseUptimeMs
-        if (base <= 0L) return 0L
-        val posMs = SystemClock.elapsedRealtime() - base
-        return posMs.coerceIn(0L, Int.MAX_VALUE.toLong())
-    }
-
-    private fun liveDanmakuAppendTimeMs(): Int {
-        val nowMs = liveDanmakuPositionMs().toInt()
-        val lastMs = liveDanmakuLastAppendMs
-        val safeMs = if (lastMs == Int.MIN_VALUE) nowMs else nowMs.coerceAtLeast(lastMs)
-        liveDanmakuLastAppendMs = safeMs
-        return safeMs
-    }
-
-    private fun appendLiveDanmakuEvent(ev: LiveMessageClient.LiveDanmakuEvent) {
-        if (!session.danmaku.enabled) return
-        if (player == null) return
-        val timeMs = liveDanmakuAppendTimeMs()
-
-        val d =
-            Danmaku(
-                timeMs = timeMs,
-                mode = 1,
-                text = ev.text,
-                color = ev.color,
-                fontSize = 25,
-                weight = 0,
-                attr = 0,
-                emotes = ev.emotes.takeIf { it.isNotEmpty() },
-            )
-        binding.danmakuView.appendDanmakus(listOf(d), maxItems = 2000, alreadySorted = true)
-    }
-
-    private fun loadInitialSuperChats(roomId: Long) {
-        superChatLoadJob?.cancel()
-        superChatLoadJob =
-            lifecycleScope.launch {
-                try {
-                    val items =
-                        BiliApi.liveSuperChats(roomId)
-                            .sortedBy { it.startTimeSeconds ?: Long.MAX_VALUE }
-                    items.forEach(superChatOverlay::submit)
-                    AppLog.i("LiveSuperChat", "initial room=$roomId count=${items.size}")
-                } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
-                    AppLog.w("LiveSuperChat", "initial fetch failed room=$roomId", t)
-                }
-            }
-    }
-
-    private fun startTemporarySuperChatPreview() {
-        if (!BuildConfig.DEBUG || !TEMPORARY_SUPER_CHAT_PREVIEW_ENABLED) return
-        if (temporarySuperChatPreviewStarted) return
-        temporarySuperChatPreviewStarted = true
-
-        val nowSeconds = System.currentTimeMillis() / 1_000L
-        temporarySuperChatPreviewItems(nowSeconds).forEach(superChatOverlay::submit)
-        AppLog.i(
-            "LiveSuperChat",
-            "temporary preview queued count=5 danmakuEnabled=${session.danmaku.enabled}",
-        )
-    }
-
-    private fun temporarySuperChatPreviewItems(nowSeconds: Long): List<LiveSuperChat> {
-        fun preview(
-            id: Long,
-            user: String,
-            price: Long,
-            message: String,
-            headerColor: String,
-            bodyColor: String,
-            priceColor: String,
-            messageColor: String = "#FFFFFF",
-        ) = LiveSuperChat(
-            id = id,
-            uid = 0L,
-            userName = user,
-            userFaceUrl = roomFace,
-            userNameColor = "#4A4A4A",
-            price = price,
-            message = message,
-            backgroundImageUrl = null,
-            backgroundColor = headerColor,
-            backgroundBottomColor = bodyColor,
-            backgroundPriceColor = priceColor,
-            messageFontColor = messageColor,
-            startTimeSeconds = nowSeconds,
-            endTimeSeconds = nowSeconds + TEMPORARY_SUPER_CHAT_EXPIRY_SECONDS,
-            durationSeconds = TEMPORARY_SUPER_CHAT_DURATION_SECONDS,
-        )
-
-        return listOf(
-            preview(
-                id = -1L,
-                user = "SC é¢„è§ˆ Â· 1/5",
-                price = 30L,
-                message = "ç¬¬ä¸€æ¡ï¼šçŸ­æ–‡æœ¬ä¸åŸºç¡€è“è‰²æ ·å¼ã€‚",
-                headerColor = "#EDF5FF",
-                bodyColor = "#2A60B2",
-                priceColor = "#7497CD",
-            ),
-            preview(
-                id = -2L,
-                user = "SC é¢„è§ˆ Â· 2/5",
-                price = 50L,
-                message = "ç¬¬äºŒæ¡ï¼šç¨é•¿ä¸€äº›çš„é†’ç›®ç•™è¨€ï¼Œç”¨æ¥è§‚å¯Ÿä¸¤è¡Œæ­£æ–‡çš„é—´è·å’Œæ¢è¡Œæ•ˆæœã€‚",
-                headerColor = "#E1F7FF",
-                bodyColor = "#287D9B",
-                priceColor = "#5B9CB5",
-            ),
-            preview(
-                id = -3L,
-                user = "SC é¢„è§ˆ Â· 3/5",
-                price = 100L,
-                message = "ç¬¬ä¸‰æ¡ï¼šæµ‹è¯•æš–é»„è‰²ä»·æ ¼æ¡£ä½ï¼Œä»¥åŠæµ…è‰²å¤´éƒ¨ä¸­çš„æ˜µç§°ã€é‡‘é¢å¯¹æ¯”åº¦ã€‚",
-                headerColor = "#FFF4D6",
-                bodyColor = "#C88A1A",
-                priceColor = "#B97B12",
-            ),
-            preview(
-                id = -4L,
-                user = "SC é¢„è§ˆ Â· 4/5",
-                price = 500L,
-                message = "ç¬¬å››æ¡ï¼šè¿™æ˜¯æ›´é•¿çš„æ©™è‰² SCã€‚å®ƒä¼šç»§ç»­èµ°æ­£å¼é˜Ÿåˆ—ï¼ŒéªŒè¯å¡ç‰‡åˆ‡æ¢ã€æ­£æ–‡æœ€å¤šå››è¡Œä»¥åŠåº•éƒ¨ OSD å‡ºç°æ—¶çš„é¿è®©ä½ç½®ã€‚",
-                headerColor = "#FFE8D5",
-                bodyColor = "#D75A24",
-                priceColor = "#C65324",
-            ),
-            preview(
-                id = -5L,
-                user = "SC é¢„è§ˆ Â· 5/5",
-                price = 1_000L,
-                message = "ç¬¬äº”æ¡ï¼šé«˜é‡‘é¢çº¢è‰²æ ·å¼ï¼Œé¢„è§ˆç»“æŸåä¼šè‡ªåŠ¨æ·¡å‡ºã€‚",
-                headerColor = "#FFE1E6",
-                bodyColor = "#A9233D",
-                priceColor = "#C54C63",
-            ),
-        )
-    }
-
-    private fun showQualityDialog() {
-        val play = lastPlay ?: run {
-            AppToast.show(this, "æš‚æ— å¯ç”¨æ¸…æ™°åº¦")
-            return
-        }
-        val available = play.acceptQn.ifEmpty { play.qnDesc.keys.sortedDescending() }.distinct()
-        if (available.isEmpty()) {
-            AppToast.show(this, "æš‚æ— å¯ç”¨æ¸…æ™°åº¦")
-            return
-        }
-        val optionsAvailable = available.sortedWith(compareBy({ it != LIVE_QN_ORIGINAL }, { -it }))
-        val options = optionsAvailable.map { q -> liveQnLabel(q, play) }
-        val current = session.targetQn.takeIf { it > 0 } ?: play.currentQn
-        val checked =
-            optionsAvailable.indexOf(current).takeIf { it >= 0 }
-                ?: optionsAvailable.indexOf(LIVE_QN_ORIGINAL).takeIf { it >= 0 }
-                ?: 0
-        AppPopup.singleChoice(
-            context = this,
-            title = "æ¸…æ™°åº¦",
-            items = options,
-            checkedIndex = checked,
-        ) { which, _ ->
-            val picked = optionsAvailable.getOrNull(which) ?: return@singleChoice
-            session = session.copy(targetQn = picked, lineOrder = 1, originFailCount = 0)
-            resetPlaybackRecoveryState()
-            refreshSettings()
-            lifecycleScope.launch { loadAndPlay(initial = false) }
-        }
-    }
-
-    private fun showLineDialog() {
-        val play = lastPlay ?: run {
-            AppToast.show(this, "æš‚æ— å¯ç”¨çº¿è·¯")
-            return
-        }
-        val lines = play.lines
-        if (lines.isEmpty()) {
-            AppToast.show(this, "æš‚æ— å¯ç”¨çº¿è·¯")
-            return
-        }
-        val options = lines.map { "çº¿è·¯ ${it.order}" }
-        val checked = (session.lineOrder - 1).coerceIn(0, lines.size - 1)
-        AppPopup.singleChoice(
-            context = this,
-            title = "çº¿è·¯",
-            items = options,
-            checkedIndex = checked,
-        ) { which, _ ->
-            val picked = lines.getOrNull(which) ?: return@singleChoice
-            session =
-                if (isSignedLiveUrl(picked.url)) {
-                    session.copy(lineOrder = picked.order)
-                } else {
-                    // User explicitly chooses an origin line: allow retrying origin mode.
-                    session.copy(lineOrder = picked.order, originFailCount = 0)
-                }
-            resetPlaybackRecoveryState()
-            refreshSettings()
-            lifecycleScope.launch { loadAndPlay(initial = false) }
-        }
-    }
-
-    private fun updatePlayPauseIcon(isPlaying: Boolean) {
-        val icon = if (isPlaying) blbl.cat3399.R.drawable.ic_player_pause else blbl.cat3399.R.drawable.ic_player_play
-        binding.btnPlayPause.setImageResource(icon)
-    }
-
-    private fun updateDanmakuButton() {
-        binding.btnDanmaku.imageTintList = null
-        binding.btnDanmaku.isSelected = session.danmaku.enabled
-    }
-
-    private fun updateDebugOverlay() {
-        val enabled = session.debugEnabled
-        binding.tvDebug.visibility = if (enabled) View.VISIBLE else View.GONE
-        binding.danmakuView.setDebugEnabled(enabled)
-        debugJob?.cancel()
-        if (!enabled) return
-        val engine = player ?: return
-        debugJob =
-            lifecycleScope.launch {
-                while (isActive) {
-                    binding.tvDebug.text =
-                        when (engine) {
-                            is ExoPlayerEngine -> buildExoDebugText(engine.exoPlayer)
-                            is IjkPlayerEngine -> buildIjkDebugText(engine)
-                            else -> "-"
-                        }
-                    delay(500)
-                }
-            }
-    }
-
-    private fun buildExoDebugText(exo: ExoPlayer): String {
-        updateDebugVideoStatsFromCounters(exo)
-        val trackFormat = pickSelectedVideoFormat(exo)
-        val trackBitrate =
-            trackFormat
-                ?.let { format ->
-                    format.averageBitrate.takeIf { it > 0 }
-                        ?: format.bitrate.takeIf { it > 0 }
-                        ?: format.peakBitrate.takeIf { it > 0 }
-                }?.toLong()
-        val brBps = liveHlsDebugInfo?.recentBitrateBps?.takeIf { it > 0L } ?: trackBitrate
-        val state =
-            when (exo.playbackState) {
-                Player.STATE_IDLE -> "IDLE"
-                Player.STATE_BUFFERING -> "BUFFERING"
-                Player.STATE_READY -> "READY"
-                Player.STATE_ENDED -> "ENDED"
-                else -> exo.playbackState.toString()
-            }
-        return buildString {
-            appendLiveDebugHeader(this, state = state, isPlaying = exo.isPlaying, playWhenReady = exo.playWhenReady)
-            append("pos=").append(exo.currentPosition).append("ms")
-            append(" buf=").append(exo.bufferedPosition).append("ms")
-            append(" spd=").append(String.format(Locale.US, "%.2f", exo.playbackParameters.speed))
-            append('\n')
-
-            append("res=").append(buildDebugResolutionText(exo, trackFormat))
-            append(" fps=").append(formatDebugFps(debug.renderFps) ?: formatDebugFps(debug.videoInputFps ?: trackFormat?.frameRate) ?: "-")
-            append(" br=").append(formatBitrateKbps(brBps))
-            appendCdnHostLine(this)
-
-            buildDebugDisplayText()?.let { disp ->
-                append("disp=").append(disp)
-                append('\n')
-            }
-
-            append("decoder=").append(shortenDebugValue(debug.videoDecoderName ?: "-", maxChars = 64))
-            append(" drop=").append(debug.droppedFramesTotal)
-            append(" rebuffer=").append(debug.rebufferCount)
-            append('\n')
-
-            appendLiveHlsDebug(this)
-            appendDanmakuDebug(this)
-        }
-    }
-
-    private fun buildIjkDebugText(engine: IjkPlayerEngine): String {
-        val snap = engine.debugSnapshot()
-        val state =
-            when (snap.playbackState) {
-                Player.STATE_IDLE -> "IDLE"
-                Player.STATE_BUFFERING -> "BUFFERING"
-                Player.STATE_READY -> "READY"
-                Player.STATE_ENDED -> "ENDED"
-                else -> snap.playbackState.toString()
-            }
-        val resolution =
-            if ((snap.videoWidth ?: 0) > 0 && (snap.videoHeight ?: 0) > 0) {
-                "${snap.videoWidth}x${snap.videoHeight}"
-            } else {
-                "-"
-            }
-        val decoder =
-            when (snap.videoDecoder) {
-                tv.danmaku.ijk.media.player.IjkMediaPlayer.FFP_PROPV_DECODER_MEDIACODEC -> "MediaCodec"
-                tv.danmaku.ijk.media.player.IjkMediaPlayer.FFP_PROPV_DECODER_AVCODEC -> "avcodec"
-                else -> "-"
-            }
-        return buildString {
-            appendLiveDebugHeader(this, state = state, isPlaying = snap.isPlaying, playWhenReady = snap.playWhenReady)
-            append("pos=").append(snap.positionMs).append("ms")
-            append(" buf=").append(snap.bufferedPositionMs).append("ms")
-            append(" spd=").append(String.format(Locale.US, "%.2f", snap.playbackSpeed))
-            append('\n')
-
-            append("res=").append(resolution)
-            append(" fps=").append(formatDebugFps(snap.fpsOutput ?: snap.fpsDecode) ?: "-")
-            append(" br=").append(formatBitrateKbps(snap.bitRate.takeIf { it > 0L }))
-            appendCdnHostLine(this)
-
-            buildDebugDisplayText()?.let { disp ->
-                append("disp=").append(disp)
-                append('\n')
-            }
-
-            append("decoder=").append(decoder)
-            if (snap.tcpSpeed > 0L) {
-                append(" net=").append(String.format(Locale.US, "%.2f", snap.tcpSpeed * 8.0 / 1_000_000.0)).append("Mbps")
-            }
-            append(" vCache=").append(snap.videoCachedDurationMs.coerceAtLeast(0L)).append("ms")
-            append(" aCache=").append(snap.audioCachedDurationMs.coerceAtLeast(0L)).append("ms")
-            append('\n')
-
-            appendDanmakuDebug(this)
-        }
-    }
-
-    private fun appendLiveDebugHeader(sb: StringBuilder, state: String, isPlaying: Boolean, playWhenReady: Boolean) {
-        val play = lastPlay
-        sb.append("room=").append(realRoomId)
-        sb.append(" qn=").append(play?.currentQn ?: 0)
-        sb.append(" line=").append(session.lineOrder)
-        sb.append(" state=").append(state)
-        sb.append(" playing=").append(isPlaying)
-        sb.append(" pwr=").append(playWhenReady)
-        sb.append('\n')
-    }
-
-    private fun appendCdnHostLine(sb: StringBuilder) {
-        val cdnHost = debug.videoTransferHost?.trim().takeIf { !it.isNullOrBlank() } ?: debug.cdnHost?.trim().takeIf { !it.isNullOrBlank() } ?: "-"
-        if (cdnHost.length <= 42) {
-            sb.append(" cdn=").append(cdnHost)
-            sb.append('\n')
-        } else {
-            sb.append('\n')
-            sb.append("cdn=").append(cdnHost)
-            sb.append('\n')
-        }
-    }
-
-    private fun appendLiveHlsDebug(sb: StringBuilder) {
-        val info = liveHlsDebugInfo ?: return
-        sb.append("hls=")
-        var hasField = false
-        info.lastSegmentSequence?.let {
-            sb.append("seq=").append(it)
-            hasField = true
-        } ?: info.mediaSequence?.let {
-            sb.append("seq=").append(it)
-            hasField = true
-        }
-        info.targetDurationSec?.let {
-            if (hasField) sb.append(' ')
-            sb.append("td=").append(formatDebugSeconds(it)).append('s')
-            hasField = true
-        }
-        info.lastSegmentUri?.substringAfterLast('/')?.takeIf { it.isNotBlank() }?.let {
-            if (hasField) sb.append(' ')
-            sb.append("seg=").append(shortenDebugValue(it, maxChars = 24))
-            hasField = true
-        }
-        if (info.segmentCount > 0) {
-            if (hasField) sb.append(' ')
-            sb.append("win=").append(info.segmentCount)
-            hasField = true
-        }
-        if (!hasField) sb.append('-')
-        sb.append('\n')
-
-        if (!info.lastAuxRaw.isNullOrBlank()) {
-            sb.append("aux=").append(shortenDebugValue(info.lastAuxRaw, maxChars = 48)).append('\n')
-        }
-        if (!info.mapUri.isNullOrBlank()) {
-            sb.append("map=").append(shortenDebugValue(info.mapUri.substringAfterLast('/'), maxChars = 32)).append('\n')
-        }
-    }
-
-    private fun appendDanmakuDebug(sb: StringBuilder) {
-        runCatching { binding.danmakuView.getDebugStats() }.getOrNull()?.let { dm ->
-            sb.append("dm=").append(if (dm.configEnabled) "on" else "off")
-            sb.append(" fps=").append(String.format(Locale.US, "%.1f", dm.drawFps))
-            sb.append(" act=").append(dm.lastFrameActive)
-            sb.append(" pend=").append(dm.lastFramePending)
-            sb.append(" hit=").append(dm.lastFrameCachedDrawn).append('/').append(dm.lastFrameActive)
-            sb.append(" fb=").append(dm.lastFrameFallbackDrawn)
-            sb.append(" q=").append(dm.queueDepth)
-            if (dm.invalidateFull) {
-                sb.append(" inv=full")
-            } else {
-                sb.append(" inv=").append(dm.invalidateTopPx).append('-').append(dm.invalidateBottomPx)
-            }
-        }
-    }
-
-    private fun reportLiveRoomEntry(roomId: Long) {
-        if (roomId <= 0L || lastLiveStatus != 1) return
-        if (liveEntryReportedRoomId == roomId) return
-        liveEntryReportedRoomId = roomId
-        lifecycleScope.launch {
-            runCatching { BiliApi.liveRoomEntryAction(roomId) }
-                .onSuccess { AppLog.d("LiveReport", "entry ok room=$roomId") }
-                .onFailure { t ->
-                    if (t is CancellationException) throw t
-                    if (liveEntryReportedRoomId == roomId) liveEntryReportedRoomId = 0L
-                    AppLog.w("LiveReport", "entry failed room=$roomId", t)
-                }
-        }
-    }
-
-    private fun updateDebugVideoStatsFromCounters(exo: ExoPlayer) {
-        val nowMs = SystemClock.elapsedRealtime()
-        val counters = exo.videoDecoderCounters ?: return
-        counters.ensureUpdated()
-        debug.droppedFramesTotal = maxOf(debug.droppedFramesTotal, counters.droppedBufferCount.toLong())
-
-        val count = counters.renderedOutputBufferCount
-        val lastCount = debug.renderedFramesLastCount
-        val lastAt = debug.renderedFramesLastAtMs
-        debug.renderedFramesLastCount = count
-        debug.renderedFramesLastAtMs = nowMs
-
-        if (lastCount == null || lastAt == null) return
-        val deltaMs = nowMs - lastAt
-        val deltaFrames = count - lastCount
-        if (deltaMs <= 0L || deltaMs > 10_000L) return
-        if (deltaFrames <= 0) return
-        val instantFps = (deltaFrames * 1000f) / deltaMs.toFloat()
-        debug.renderFps = debug.renderFps?.let { it * 0.7f + instantFps * 0.3f } ?: instantFps
-    }
-
-    private fun buildDebugResolutionText(exo: ExoPlayer, trackFormat: Format?): String {
-        val videoSize = exo.videoSize
-        val width = videoSize.width.takeIf { it > 0 } ?: debug.videoInputWidth ?: 0
-        val height = videoSize.height.takeIf { it > 0 } ?: debug.videoInputHeight ?: 0
-        if (width > 0 && height > 0) return "${width}x${height}"
-        val trackWidth = trackFormat?.width?.takeIf { it > 0 } ?: 0
-        val trackHeight = trackFormat?.height?.takeIf { it > 0 } ?: 0
-        return if (trackWidth > 0 && trackHeight > 0) "${trackWidth}x${trackHeight}" else "-"
-    }
-
-    private fun pickSelectedVideoFormat(exo: ExoPlayer): Format? {
-        val tracks = exo.currentTracks
-        for (group in tracks.groups) {
-            if (!group.isSelected) continue
-            for (i in 0 until group.length) {
-                if (!group.isTrackSelected(i)) continue
-                val format = group.getTrackFormat(i)
-                val mime = format.sampleMimeType ?: ""
-                if (mime.startsWith("video/")) return format
-            }
-        }
-        return null
-    }
-
-    private fun formatDebugFps(fps: Float?): String? {
-        val value = fps?.takeIf { it > 0f } ?: return null
-        val rounded = value.roundToInt().toFloat()
-        return if (abs(value - rounded) < 0.05f) rounded.toInt().toString() else String.format(Locale.US, "%.1f", value)
-    }
-
-    private fun formatDebugSeconds(seconds: Double): String {
-        val rounded = seconds.roundToInt().toDouble()
-        return if (abs(seconds - rounded) < 0.01) rounded.toInt().toString() else String.format(Locale.US, "%.2f", seconds)
-    }
-
-    private fun formatBitrateKbps(bps: Long?): String {
-        val value = bps?.takeIf { it > 0L } ?: return "-"
-        return String.format(Locale.US, "%.1fkbps", value / 1000.0)
-    }
-
-    private fun shortenDebugValue(value: String, maxChars: Int): String {
-        val text = value.trim()
-        if (text.length <= maxChars) return text
-        return text.take(maxChars - 1) + "â€¦"
-    }
-
-    private fun buildDebugDisplayText(): String? {
-        val display = binding.root.display ?: return null
-        val hz = display.refreshRate.takeIf { it > 0f }
-        if (Build.VERSION.SDK_INT < 23) {
-            return hz?.let { String.format(Locale.US, "%.0fHz", it) } ?: "-"
-        }
-        val mode = display.mode
-        val w = mode.physicalWidth.takeIf { it > 0 } ?: 0
-        val h = mode.physicalHeight.takeIf { it > 0 } ?: 0
-        val mhz = mode.refreshRate.takeIf { it > 0f } ?: hz
-        val hzText = mhz?.let { String.format(Locale.US, "%.0fHz", it) } ?: "-"
-        if (w <= 0 || h <= 0) return hzText
-        return "${w}x${h}@${hzText}"
-    }
-
-    private fun liveQnLabel(qn: Int, play: BiliApi.LivePlayUrl?): String {
-        val fromApi = play?.qnDesc?.get(qn)?.takeIf { it.isNotBlank() }
-        if (fromApi != null) return fromApi
-        return when (qn) {
-            30000 -> "æœæ¯”"
-            20000 -> "4K"
-            10000 -> "åŸç”»"
-            400 -> "è“å…‰"
-            250 -> "è¶…æ¸…"
-            150 -> "é«˜æ¸…"
-            80 -> "æµç•…"
-            else -> qn.toString()
-        }
-    }
-
-    private fun LiveSession.toEngineSwitchJsonString(): String {
-        return JSONObject().apply {
-            put("v", 1)
-            put("engineKind", engineKind.prefValue)
-            put("targetQn", targetQn)
-            put("lineOrder", lineOrder)
-            put("originFailCount", originFailCount)
-            put("highBitrateEnabled", highBitrateEnabled)
-            put("danmakuEnabled", danmaku.enabled)
-            put("danmakuOpacity", danmaku.opacity.toDouble())
-            put("danmakuTextSizeSp", danmaku.textSizeSp.toDouble())
-            put("danmakuFontWeight", danmaku.fontWeight.prefValue)
-            put("danmakuStrokeWidthPx", danmaku.strokeWidthPx)
-            put("danmakuSpeedLevel", danmaku.speedLevel)
-            put("danmakuArea", danmaku.area.toDouble())
-            put("danmakuLaneDensity", danmaku.laneDensity.prefValue)
-            put("debugEnabled", debugEnabled)
-        }.toString()
-    }
-
-    private fun LiveSession.restoreFromEngineSwitchJsonString(raw: String): LiveSession {
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return this
-
-        fun optFloat(key: String, fallback: Float): Float {
-            val value = obj.optDouble(key, fallback.toDouble()).toFloat()
-            if (!value.isFinite()) return fallback
-            return value
-        }
-
-        fun optInt(key: String, fallback: Int): Int {
-            return obj.optInt(key, fallback)
-        }
-
-        fun normalizeDanmakuStrokeWidthPx(value: Int): Int {
-            return when {
-                value <= 1 -> 0
-                value <= 3 -> 2
-                value <= 5 -> 4
-                else -> 6
-            }
-        }
-
-        val restoredEngineKind = PlayerEngineKind.fromPrefValue(obj.optString("engineKind", engineKind.prefValue))
-        val restoredTargetQn = optInt("targetQn", targetQn).takeIf { it > 0 } ?: targetQn
-        val restoredLineOrder = optInt("lineOrder", lineOrder).takeIf { it > 0 } ?: lineOrder
-        val restoredOriginFailCount = optInt("originFailCount", originFailCount).coerceAtLeast(0)
-        val restoredHighBitrateEnabled = obj.optBoolean("highBitrateEnabled", highBitrateEnabled)
-        val restoredDanmakuEnabled = obj.optBoolean("danmakuEnabled", danmaku.enabled)
-        val restoredDanmakuOpacity = optFloat("danmakuOpacity", danmaku.opacity).coerceIn(0.05f, 1.0f)
-        val restoredDanmakuTextSizeSp = optFloat("danmakuTextSizeSp", danmaku.textSizeSp).coerceIn(10f, 60f)
-        val restoredDanmakuFontWeight = DanmakuFontWeight.fromPrefValue(obj.optString("danmakuFontWeight", danmaku.fontWeight.prefValue))
-        val restoredDanmakuStrokeWidthPx = normalizeDanmakuStrokeWidthPx(optInt("danmakuStrokeWidthPx", danmaku.strokeWidthPx))
-        val restoredDanmakuSpeedLevel = optInt("danmakuSpeedLevel", danmaku.speedLevel).coerceIn(1, 10)
-        val restoredDanmakuArea = AppPrefs.normalizeLegacyDanmakuAreaCompat(optFloat("danmakuArea", danmaku.area))
-        val restoredDanmakuLaneDensity = DanmakuLaneDensity.fromPrefValue(obj.optString("danmakuLaneDensity", danmaku.laneDensity.prefValue))
-        val restoredDebugEnabled = obj.optBoolean("debugEnabled", debugEnabled)
-
-        return copy(
-            engineKind = restoredEngineKind,
-            targetQn = restoredTargetQn,
-            lineOrder = restoredLineOrder,
-            originFailCount = restoredOriginFailCount,
-            highBitrateEnabled = restoredHighBitrateEnabled,
-            danmaku =
-                danmaku.copy(
-                    enabled = restoredDanmakuEnabled,
-                    opacity = restoredDanmakuOpacity,
-                    textSizeSp = restoredDanmakuTextSizeSp,
-                    fontWeight = restoredDanmakuFontWeight,
-                    strokeWidthPx = restoredDanmakuStrokeWidthPx,
-                    speedLevel = restoredDanmakuSpeedLevel,
-                    area = restoredDanmakuArea,
-                    laneDensity = restoredDanmakuLaneDensity,
-                ),
-            debugEnabled = restoredDebugEnabled,
-        )
-    }
-
-    private data class LiveSession(
-        val engineKind: PlayerEngineKind = PlayerEngineKind.fromPrefValue(BiliClient.prefs.playerEngineKind),
-        val targetQn: Int = LIVE_QN_ORIGINAL,
-        val lineOrder: Int = 1,
-        val originFailCount: Int = 0,
-        val highBitrateEnabled: Boolean = BiliClient.prefs.liveHighBitrateEnabled,
-        val danmaku: DanmakuSessionSettings =
-            DanmakuSessionSettings(
-                enabled = BiliClient.prefs.danmakuEnabled,
-                opacity = BiliClient.prefs.danmakuOpacity,
-                textSizeSp = BiliClient.prefs.danmakuTextSizeSp,
-                fontWeight = DanmakuFontWeight.fromPrefValue(BiliClient.prefs.danmakuFontWeight),
-                strokeWidthPx = BiliClient.prefs.danmakuStrokeWidthPx,
-                speedLevel = BiliClient.prefs.danmakuSpeed,
-                area = BiliClient.prefs.danmakuArea,
-                laneDensity = DanmakuLaneDensity.fromPrefValue(BiliClient.prefs.danmakuLaneDensity),
-            ),
-        val debugEnabled: Boolean = BiliClient.prefs.playerDebugEnabled,
-    )
-
-    companion object {
-        const val EXTRA_ROOM_ID = "room_id"
-        const val EXTRA_TITLE = "title"
-        const val EXTRA_UNAME = "uname"
-        const val EXTRA_SITE = "site"
-
-        private const val EXTRA_ENGINE_SWITCH_SESSION_JSON = "engine_switch_session_json"
-        private const val LIVE_QN_ORIGINAL = 10_000
-
-        private const val AUTO_HIDE_MS = 4_000L
-        private const val SEEK_HINT_HIDE_DELAY_MS = 900L
-        // Temporary visual review hook. Remove after the SuperChat design is approved.
-        private const val TEMPORARY_SUPER_CHAT_PREVIEW_ENABLED = false
-        private const val TEMPORARY_SUPER_CHAT_DURATION_SECONDS = 5L
-        private const val TEMPORARY_SUPER_CHAT_EXPIRY_SECONDS = 5 * 60L
-        private const val BACK_DOUBLE_PRESS_WINDOW_MS = 2_500L
-        private const val AUTO_FAILOVER_WINDOW_MS = 12_000L
-        private const val AUTO_FAILOVER_MIN_INTERVAL_MS = 1_200L
-        private const val AUTO_FAILOVER_MAX_SWITCHES = 6
-        private const val ORIGIN_FAIL_BEFORE_SIGNED = 5
-        private const val BEHIND_LIVE_WINDOW_RECOVER_WINDOW_MS = 15_000L
-        private const val BEHIND_LIVE_WINDOW_RECOVER_MIN_INTERVAL_MS = 1_200L
-        private const val BEHIND_LIVE_WINDOW_MAX_RECOVERS = 2
-    }
-}
+                enó½9ÚÚ$z{-®éÜj×\šY]Âˆ[™›ÚYšYH
+ÚYÜÜÛœÛÜ—ÜİX›Z]İ[X›˜Z[È‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚH[Y[‹Ü^Y\—ÜÜÛœÛÜ—ÜİX›Z]İ[X—ÚZYÚ‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[İ\İÔİ\ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİÕÜÙHœ\™[ˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—ÜÜÛœÛÜ—ÜİX›Z]Üİ]\È‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[”İ\HŒM™‚ˆ[™›ÚY™[\Ú^™OH™[™‚ˆ[™›ÚY™Ü˜]š]OH™[™‚ˆ[™›ÚY›X^[™\ÏHŒH‚ˆ[™›ÚY^ÛÛÜHØ]‹ØÛÛÜ“Û”İ\™˜XÙH‚ˆ[™›ÚY^Ú^™OHŒMœÜ‚ˆ\›^[İ]ØÛÛœİ˜Z[›İÛWİĞ›İÛSÙHYÜÜÛœÛÜ—ÜİX›Z]Ø]Û—Ü›İÈ‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[İ\İÑ[™ÙHYÜÜÛœÛÜ—ÜİX›Z]Ø]Û—Ü›İÈ‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİÕÜÙHYÜÜÛœÛÜ—ÜİX›Z]Ø]Û—Ü›İÈˆÏ‚‚ˆ››˜Ø]ÌÎNK™™X]\™Kœ^Y\‹”ÜÛœÛÜ”İX›Z][Y[[™UšY]Âˆ[™›ÚYšYH
+ÚYÜÜÛœÛÜ—ÜİX›Z]İ[Y[[™H‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚH[Y[‹Ü^Y\—ÜÜÛœÛÜ—ÜİX›Z]İ[Y[[™WÚZYÚ‚ˆ[™›ÚY™›Øİ\ØX›OHYH‚ˆ[™›ÚY™›Øİ\ØX›R[•İXÚ[ÙOH™˜[ÙH‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[İ\İÔİ\ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİĞ›İÛSÙHYÜÜÛœÛÜ—ÜİX›Z]İ[X›˜Z[ÈˆÏ‚‚ˆ[™X\“^[İ]ˆ[™›ÚYšYH
+ÚYÜÜÛœÛÜ—ÜİX›Z]Ø]Û—Ü›İÈ‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH‚ˆ[™›ÚY™Ü˜]š]OH˜Ù[\ˆ‚ˆ[™›ÚY›ÜšY[][ÛHšÜš^›Û[‚ˆ\›^[İ]ØÛÛœİ˜Z[›İÛWİĞ›İÛSÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[İ\İÔİ\ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİĞ›İÛSÙHYÜÜÛœÛÜ—ÜİX›Z]İ[Y[[™H‚‚ˆÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜]Û‹“X]\šX[]Û‚ˆ[™›ÚYšYH
+ÚYØ—ÜÜÛœÛÜ—ÜİX›Z]İ\ØY‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚH[Y[‹Ü^Y\—ÜÜÛœÛÜ—ÜİX›Z]Ø]Û—ÚZYÚ‚ˆ[™›ÚY™›Øİ\ØX›OHYH‚ˆ[™›ÚY›Z[•ÚYH[Y[‹Ü^Y\—ÜÜÛœÛÜ—ÜİX›Z]Ø]Û—ÛZ[—İÚY‚ˆ[™›ÚYœİ]S\İ[š[X]ÜH[š[X]Ü‹Ø››Ù›Øİ\×ÜØØ[H‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—ÜÜÛœÛÜ—ÜİX›Z]İ\ØY‚ˆ[™›ÚY^[Ø\ÏH™˜[ÙH‚ˆ[™›ÚY^Ú^™OHŒMÜÜ‚ˆ\˜ÛÜ›™\”˜Y]\ÏHŒL™‚ˆ\œİ›ÚÙPÛÛÜHØ]‹Ø›››Øİ\Ôİ›ÚÙPÛÛÜˆ‚ˆ\œİ›ÚÙUÚYHŒ™ˆÏ‚‚ˆÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜]Û‹“X]\šX[]Û‚ˆ[™›ÚYšYH
+ÚYØ—ÜÜÛœÛÜ—ÜİX›Z]Ù[]H‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚH[Y[‹Ü^Y\—ÜÜÛœÛÜ—ÜİX›Z]Ø]Û—ÚZYÚ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[”İ\HŒL™‚ˆ[™›ÚY™›Øİ\ØX›OHYH‚ˆ[™›ÚY›Z[•ÚYH[Y[‹Ü^Y\—ÜÜÛœÛÜ—ÜİX›Z]Ø]Û—ÛZ[—İÚY‚ˆ[™›ÚYœİ]S\İ[š[X]ÜH[š[X]Ü‹Ø››Ù›Øİ\×ÜØØ[H‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—ÜÜÛœÛÜ—ÜİX›Z]Ù[]H‚ˆ[™›ÚY^[Ø\ÏH™˜[ÙH‚ˆ[™›ÚY^Ú^™OHŒMÜÜ‚ˆ\˜ÛÜ›™\”˜Y]\ÏHŒL™‚ˆ\œİ›ÚÙPÛÛÜHØ]‹Ø›››Øİ\Ôİ›ÚÙPÛÛÜˆ‚ˆ\œİ›ÚÙUÚYHŒ™ˆÏ‚‚ˆÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜]Û‹“X]\šX[]Û‚ˆ[™›ÚYšYH
+ÚYØ—ÜÜÛœÛÜ—ÜİX›Z]ØÛÜÙH‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚH[Y[‹Ü^Y\—ÜÜÛœÛÜ—ÜİX›Z]Ø]Û—ÚZYÚ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[”İ\HŒL™‚ˆ[™›ÚY™›Øİ\ØX›OHYH‚ˆ[™›ÚY›Z[•ÚYH[Y[‹Ü^Y\—ÜÜÛœÛÜ—ÜİX›Z]Ø]Û—ÛZ[—İÚY‚ˆ[™›ÚYœİ]S\İ[š[X]ÜH[š[X]Ü‹Ø››Ù›Øİ\×ÜØØ[H‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—ÜÜÛœÛÜ—ÜİX›Z]ØÛÜÙH‚ˆ[™›ÚY^[Ø\ÏH™˜[ÙH‚ˆ[™›ÚY^Ú^™OHŒMÜÜ‚ˆ\˜ÛÜ›™\”˜Y]\ÏHŒL™‚ˆ\œİ›ÚÙPÛÛÜHØ]‹Ø›››Øİ\Ôİ›ÚÙPÛÛÜˆ‚ˆ\œİ›ÚÙUÚYHŒ™ˆÏ‚ˆÓ[™X\“^[İ]‚ˆØ[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]‚ˆØÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜Ø\™“X]\šX[Ø\™šY]Ï‚‚ˆÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜Ø\™“X]\šX[Ø\™šY]Âˆ[™›ÚYšYH
+ÚYÜ^Y\—Ú[™›×Ü[™[‚ˆ[™›ÚY›^[İ]İÚYH[Y[‹Ü^Y\—ÜÚYWÜ[™[İÚY‚ˆ[™›ÚY›^[İ]ÚZYÚHŒ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[H[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[ˆ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[—İÜ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[›İÛOH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[—Ø›İÛH‚ˆ[™›ÚYš\ÚXš[]OH™ÛÛ™H‚ˆ\˜Ø\™˜XÚÙÜ›İ[™ÛÛÜHˆĞĞÌMÌPLQH‚ˆ\˜Ø\™ÛÜ›™\”˜Y]\ÏH[Y[‹Ü^Y\—ÜÚYWÜ[™[ØÛÜ›™\—Ü˜Y]\È‚ˆ\˜Ø\™[]˜][ÛH[Y[‹Ü^Y\—ÜÚYWÜ[™[Ù[]˜][Ûˆ‚ˆ\›^[İ]ØÛÛœİ˜Z[›İÛWİĞ›İÛSÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİÕÜÙHœ\™[‚‚ˆ[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚH›X]ÚÜ\™[‚ˆ[™›ÚYœY[™ÏH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÜY[™È‚‚ˆ[™X\“^[İ]ˆ[™›ÚYšYH
+ÚYÜ›İ×Ü^Y\—Ú[™›×İXœÈ‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY™Ü˜]š]OH˜Ù[\—İ™\XØ[‚ˆ[™›ÚY›ÜšY[][ÛHšÜš^›Û[‚ˆ\›^[İ]ØÛÛœİ˜Z[İ\İÔİ\ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİÕÜÙHœ\™[‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİX—Ü^Y\—Ú[™›×Ú[›È‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—Ú[™›×Ú[›È‚ˆ[™›ÚY^ÛÛÜHÛÛÜ‹Ø››Ü[šÈ‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×İX—İ^ÜÚ^™H‚ˆ[™›ÚY^İ[OH˜›ÛˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİX—Ü^Y\—Ú[™›×ØÛÛ[Y[È‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[”İ\H[Y[‹Ü^Y\—Ú[™›×İX—ÙØ\‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—Ø—ØÛÛ[Y[È‚ˆ[™›ÚY^ÛÛÜHØ[™›ÚY˜]‹İ^ÛÛÜ”ÙXÛÛ™\H‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×İX—İ^ÜÚ^™HˆÏ‚ˆÓ[™X\“^[İ]‚‚ˆšY]Âˆ[™›ÚYšYH
+ÚYÙ]šY\—Ü^Y\—Ú[™›×İXœÈ‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚHŒY‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜHŒL‚ˆ[™›ÚY˜˜XÚÙÜ›İ[™HˆÌM‘‘‘‘‘ˆ‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[İ\İÔİ\ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİĞ›İÛSÙHYÜ›İ×Ü^Y\—Ú[™›×İXœÈˆÏ‚‚ˆ[™›ÚY˜ÛÜ™KÚYÙ]“™\İYØÜ›ÛšY]Âˆ[™›ÚYšYH
+ÚYÜØÜ›ÛÜ^Y\—Ú[™›È‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚHŒ‚ˆ[™›ÚY™š[šY]ÜÜHYH‚ˆ[™›ÚY›İ™\”ØÜ›Û[ÙOH›™]™\ˆ‚ˆ\›^[İ]ØÛÛœİ˜Z[›İÛWİĞ›İÛSÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[İ\İÔİ\ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİĞ›İÛSÙHYÙ]šY\—Ü^Y\—Ú[™›×İXœÈ‚‚ˆ[™X\“^[İ]ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›ÜšY[][ÛH™\XØ[‚ˆ[™›ÚYœY[™ÕÜHŒM‚ˆ[™›ÚYœY[™Ğ›İÛOH™‚‚ˆ[™X\“^[İ]ˆ[™›ÚYšYH
+ÚYØ—Ü^Y\—Ú[™›×İ\Ü›Ùš[H‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY™Ü˜]š]OH˜Ù[\—İ™\XØ[‚ˆ[™›ÚY›ÜšY[][ÛHšÜš^›Û[‚‚ˆÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[š[XYÙ]šY]Ë”Ú\XX›R[XYÙUšY]Âˆ[™›ÚYšYH
+ÚYÚ]—Ü^Y\—Ú[™›×Ø]˜]\ˆ‚ˆ[™›ÚY›^[İ]İÚYH[Y[‹Ü^Y\—Ú[™›×Ø]˜]\—ÜÚ^™H‚ˆ[™›ÚY›^[İ]ÚZYÚH[Y[‹Ü^Y\—Ú[™›×Ø]˜]\—ÜÚ^™H‚ˆ[™›ÚY˜ÛÛ[\ØÜš\[ÛHİš[™ËÜ^Y\—İ\Ü]ZXÚ×ÛÜ[—Ü›Ùš[H‚ˆ[™›ÚYœÜ˜ÏH[™›ÚY™˜]ØX›KÜŞ[WÙY—Ø\ÚXÛÛˆ‚ˆ\œÚ\P\X\˜[˜ÙSİ™\›^OHİ[KÔÚ\P\X\˜[˜ÙSİ™\›^WĞ››ĞÚ\˜İ[\ˆ‚ˆ\œİ›ÚÙPÛÛÜHˆÎ‘‘‘‘‘ˆ‚ˆ\œİ›ÚÙUÚYHŒYˆÏ‚‚ˆ[™X\“^[İ]ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[”İ\HŒL‚ˆ[™›ÚY›^[İ]İÙZYÚHŒH‚ˆ[™›ÚY›ÜšY[][ÛH™\XØ[‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×İ\Û˜[YH‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY™[\Ú^™OH™[™‚ˆ[™›ÚY›X^[™\ÏHŒH‚ˆ[™›ÚY^ÛÛÜHØ]‹ØÛÛÜ“Û”İ\™˜XÙH‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×İ\Û˜[YWİ^ÜÚ^™H‚ˆ[™›ÚY^İ[OH˜›ÛˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×İ\ÛY]H‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜHŒ™‚ˆ[™›ÚY™[\Ú^™OH™[™‚ˆ[™›ÚY›X^[™\ÏHŒH‚ˆ[™›ÚY^ÛÛÜHØ[™›ÚY˜]‹İ^ÛÛÜ”ÙXÛÛ™\H‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×İ\ÛY]Wİ^ÜÚ^™HˆÏ‚ˆÓ[™X\“^[İ]‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYØ—Ü^Y\—Ú[™›×Ù›ÛİÈ‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚHŒÍ™‚ˆ[™›ÚY˜˜XÚÙÜ›İ[™HØ]‹Ø›››Øİ\Ğ™Ô›İ[™‚ˆ[™›ÚY™Ü˜]š]OH˜Ù[\ˆ‚ˆ[™›ÚY›Z[•ÚYH[Y[‹Ü^Y\—Ú[™›×Ù›Ûİ×ÛZ[—İÚY‚ˆ[™›ÚYœY[™Ôİ\H[Y[‹Ü^Y\—Ú[™›×Ù›Ûİ×ÜY[™×Ú‚ˆ[™›ÚYœY[™Ñ[™H[Y[‹Ü^Y\—Ú[™›×Ù›Ûİ×ÜY[™×Ú‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—İ\Ü]ZXÚ×Ù›ÛİÈ‚ˆ[™›ÚY^ÛÛÜHØ]‹ØÛÛÜ“Û”İ\™˜XÙH‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×Ù›Ûİ×İ^ÜÚ^™HˆÏ‚ˆÓ[™X\“^[İ]‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×İ]H‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜHŒM™‚ˆ[™›ÚY™[\Ú^™OH™[™‚ˆ[™›ÚY›X^[™\ÏHŒˆ‚ˆ[™›ÚY^ÛÛÜHØ]‹ØÛÛÜ“Û”İ\™˜XÙH‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×İ]Wİ^ÜÚ^™H‚ˆ[™›ÚY^İ[OH˜›ÛˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×Üİ]È‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH‚ˆ[™›ÚY™[\Ú^™OH™[™‚ˆ[™›ÚY›X^[™\ÏHŒH‚ˆ[™›ÚY^ÛÛÜHØ[™›ÚY˜]‹İ^ÛÛÜ”ÙXÛÛ™\H‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×Üİ]×İ^ÜÚ^™HˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×Ù\ØÈ‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜHŒL‚ˆ[™›ÚY™[\Ú^™OH™[™‚ˆ[™›ÚY›X^[™\ÏHŒÈ‚ˆ[™›ÚY^ÛÛÜHØ[™›ÚY˜]‹İ^ÛÛÜ”ÙXÛÛ™\H‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×Ù\Ø×İ^ÜÚ^™HˆÏ‚‚ˆ[™X\“^[İ]ˆ[™›ÚYšYH
+ÚYÜ›İ×Ü^Y\—Ú[™›×ØXİ[ÛœÈ‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜHŒM™‚ˆ[™›ÚY˜˜\Ù[[™P[YÛ™YH™˜[ÙH‚ˆ[™›ÚY™Ü˜]š]OH˜Ù[\—İ™\XØ[‚ˆ[™›ÚY›ÜšY[][ÛHšÜš^›Û[‚‚ˆ[™X\“^[İ]ˆ[™›ÚYšYH
+ÚYØXİ[Û—Ü^Y\—Ú[™›×ÛZÙH‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]İÙZYÚHŒH‚ˆ[™›ÚY˜˜XÚÙÜ›İ[™HØ]‹Ø›››Øİ\Ğ™Ô›İ[™‚ˆ[™›ÚY™Ü˜]š]OH˜Ù[\ˆ‚ˆ[™›ÚY›ÜšY[][ÛH™\XØ[‚ˆ[™›ÚYœY[™ÒÜš^›Û[H[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÜY[™×Ú‚ˆ[™›ÚYœY[™Õ™\XØ[H[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÜY[™×İˆ‚‚ˆ[XYÙUšY]Âˆ[™›ÚYšYH
+ÚYÚ]—Ü^Y\—Ú[™›×ÛZÙH‚ˆ[™›ÚY›^[İ]İÚYH[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÚXÛÛ—ÜÚ^™H‚ˆ[™›ÚY›^[İ]ÚZYÚH[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÚXÛÛ—ÜÚ^™H‚ˆ[™›ÚY˜ÛÛ[\ØÜš\[ÛHİš[™ËØ\Û˜[YH‚ˆ[™›ÚYœÜ˜ÏH˜]ØX›KÚX×ØXİ[Û—ÛZÙH‚ˆ\[HÛÛÜ‹Ü^Y\—Ø]Û—İ[ˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×ÛZÙH‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH‚ˆ[™›ÚY^ÛÛÜHØ]‹ØÛÛÜ“Û”İ\™˜XÙH‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—İ^ÜÚ^™HˆÏ‚ˆÓ[™X\“^[İ]‚‚ˆ[™X\“^[İ]ˆ[™›ÚYšYH
+ÚYØXİ[Û—Ü^Y\—Ú[™›×ØÛÚ[ˆ‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[”İ\H‚ˆ[™›ÚY›^[İ]İÙZYÚHŒH‚ˆ[™›ÚY˜˜XÚÙÜ›İ[™HØ]‹Ø›››Øİ\Ğ™Ô›İ[™‚ˆ[™›ÚY™Ü˜]š]OH˜Ù[\ˆ‚ˆ[™›ÚY›ÜšY[][ÛH™\XØ[‚ˆ[™›ÚYœY[™ÒÜš^›Û[H[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÜY[™×Ú‚ˆ[™›ÚYœY[™Õ™\XØ[H[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÜY[™×İˆ‚‚ˆ[XYÙUšY]Âˆ[™›ÚYšYH
+ÚYÚ]—Ü^Y\—Ú[™›×ØÛÚ[ˆ‚ˆ[™›ÚY›^[İ]İÚYH[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÚXÛÛ—ÜÚ^™H‚ˆ[™›ÚY›^[İ]ÚZYÚH[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÚXÛÛ—ÜÚ^™H‚ˆ[™›ÚY˜ÛÛ[\ØÜš\[ÛHİš[™ËØ\Û˜[YH‚ˆ[™›ÚYœÜ˜ÏH˜]ØX›KÚX×ØXİ[Û—ØÛÚ[ˆ‚ˆ\[HÛÛÜ‹Ü^Y\—Ø]Û—İ[ˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×ØÛÚ[ˆ‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH‚ˆ[™›ÚY^ÛÛÜHØ]‹ØÛÛÜ“Û”İ\™˜XÙH‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—İ^ÜÚ^™HˆÏ‚ˆÓ[™X\“^[İ]‚‚ˆ[™X\“^[İ]ˆ[™›ÚYšYH
+ÚYØXİ[Û—Ü^Y\—Ú[™›×Ù˜]ˆ‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[”İ\H‚ˆ[™›ÚY›^[İ]İÙZYÚHŒH‚ˆ[™›ÚY˜˜XÚÙÜ›İ[™HØ]‹Ø›››Øİ\Ğ™Ô›İ[™‚ˆ[™›ÚY™Ü˜]š]OH˜Ù[\ˆ‚ˆ[™›ÚY›ÜšY[][ÛH™\XØ[‚ˆ[™›ÚYœY[™ÒÜš^›Û[H[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÜY[™×Ú‚ˆ[™›ÚYœY[™Õ™\XØ[H[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÜY[™×İˆ‚‚ˆ[XYÙUšY]Âˆ[™›ÚYšYH
+ÚYÚ]—Ü^Y\—Ú[™›×Ù˜]ˆ‚ˆ[™›ÚY›^[İ]İÚYH[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÚXÛÛ—ÜÚ^™H‚ˆ[™›ÚY›^[İ]ÚZYÚH[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—ÚXÛÛ—ÜÚ^™H‚ˆ[™›ÚY˜ÛÛ[\ØÜš\[ÛHİš[™ËØ\Û˜[YH‚ˆ[™›ÚYœÜ˜ÏH˜]ØX›KÚX×ØXİ[Û—Ù˜]ˆ‚ˆ\[HÛÛÜ‹Ü^Y\—Ø]Û—İ[ˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×Ù˜]ˆ‚ˆ[™›ÚY›^[İ]İÚYHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH‚ˆ[™›ÚY^ÛÛÜHØ]‹ØÛÛÜ“Û”İ\™˜XÙH‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×ØXİ[Û—İ^ÜÚ^™HˆÏ‚ˆÓ[™X\“^[İ]‚ˆÓ[™X\“^[İ]‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×ÜÚ[—İ]H‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜHŒN‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—Û\İİX—Ü\È‚ˆ[™›ÚY^ÛÛÜHØ]‹ØÛÛÜ“Û”İ\™˜XÙH‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×ÜÙXİ[Û—İ]Wİ^ÜÚ^™H‚ˆ[™›ÚY^İ[OH˜›ÛˆÏ‚‚ˆ[™›ÚYœ™XŞXÛ\šY]ËÚYÙ]”™XŞXÛ\•šY]Âˆ[™›ÚYšYH
+ÚYÜ™XŞXÛ\—Ü^Y\—Ú[™›×ÜÚ[ˆ‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH‚ˆ[™›ÚY˜Û\Ú[™[H™˜[ÙH‚ˆ[™›ÚY˜Û\ÔY[™ÏH™˜[ÙH‚ˆ[™›ÚY›™\İYØÜ›Û[™Ñ[˜X›YH™˜[ÙH‚ˆ[™›ÚY›İ™\”ØÜ›Û[ÙOH›™]™\ˆ‚ˆ[™›ÚYœY[™Ğ›İÛOHŒ™ˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×ÜÚ[—Ú[‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜHŒ™‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—Û\İÙ[\H‚ˆ[™›ÚY^ÛÛÜHØ[™›ÚY˜]‹İ^ÛÛÜ”ÙXÛÛ™\H‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×Ù\Ø×İ^ÜÚ^™H‚ˆ[™›ÚYš\ÚXš[]OH™ÛÛ™HˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×Ü™XÛÛ[Y[™İ]H‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜHŒN‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—Û\İİX—Ü™XÛÛ[Y[™‚ˆ[™›ÚY^ÛÛÜHØ]‹ØÛÛÜ“Û”İ\™˜XÙH‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×ÜÙXİ[Û—İ]Wİ^ÜÚ^™H‚ˆ[™›ÚY^İ[OH˜›ÛˆÏ‚‚ˆ[™›ÚYœ™XŞXÛ\šY]ËÚYÙ]”™XŞXÛ\•šY]Âˆ[™›ÚYšYH
+ÚYÜ™XŞXÛ\—Ü^Y\—Ú[™›×Ü™XÛÛ[Y[™‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH‚ˆ[™›ÚY˜Û\Ú[™[H™˜[ÙH‚ˆ[™›ÚY˜Û\ÔY[™ÏH™˜[ÙH‚ˆ[™›ÚY›™\İYØÜ›Û[™Ñ[˜X›YH™˜[ÙH‚ˆ[™›ÚY›İ™\”ØÜ›Û[ÙOH›™]™\ˆ‚ˆ[™›ÚYœY[™Ğ›İÛOHŒ™ˆÏ‚‚ˆ^šY]Âˆ[™›ÚYšYH
+ÚYİ—Ü^Y\—Ú[™›×Ü™XÛÛ[Y[™Ú[‚ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚHÜ˜\ØÛÛ[‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜHŒ™‚ˆ[™›ÚY^Hİš[™ËÜ^Y\—Ú[™›×Ü™XÛÛ[Y[™Ù[\H‚ˆ[™›ÚY^ÛÛÜHØ[™›ÚY˜]‹İ^ÛÛÜ”ÙXÛÛ™\H‚ˆ[™›ÚY^Ú^™OH[Y[‹Ü^Y\—Ú[™›×Ù\Ø×İ^ÜÚ^™H‚ˆ[™›ÚYš\ÚXš[]OH™ÛÛ™HˆÏ‚ˆÓ[™X\“^[İ]‚ˆØ[™›ÚY˜ÛÜ™KÚYÙ]“™\İYØÜ›ÛšY]Ï‚ˆØ[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]‚ˆØÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜Ø\™“X]\šX[Ø\™šY]Ï‚‚ˆÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜Ø\™“X]\šX[Ø\™šY]Âˆ[™›ÚYšYH
+ÚYÜÙ][™Ü×Ü[™[‚ˆ[™›ÚY›^[İ]İÚYH[Y[‹Ü^Y\—ÜÚYWÜ[™[İÚY‚ˆ[™›ÚY›^[İ]ÚZYÚHŒ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[H[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[ˆ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[—İÜ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[›İÛOH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[—Ø›İÛH‚ˆ[™›ÚY˜Û\Ú[™[H™˜[ÙH‚ˆ[™›ÚY˜Û\ÔY[™ÏH™˜[ÙH‚ˆ[™›ÚYš\ÚXš[]OH™ÛÛ™H‚ˆ\˜Ø\™˜XÚÙÜ›İ[™ÛÛÜHˆĞĞÌQLQLQH‚ˆ\˜Ø\™ÛÜ›™\”˜Y]\ÏH[Y[‹Ü^Y\—ÜÚYWÜ[™[ØÛÜ›™\—Ü˜Y]\È‚ˆ\˜Ø\™[]˜][ÛH[Y[‹Ü^Y\—ÜÚYWÜ[™[Ù[]˜][Ûˆ‚ˆ\›^[İ]ØÛÛœİ˜Z[›İÛWİĞ›İÛSÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİÕÜÙHœ\™[‚‚ˆ[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚH›X]ÚÜ\™[‚ˆ[™›ÚY˜Û\Ú[™[H™˜[ÙH‚ˆ[™›ÚY˜Û\ÔY[™ÏH™˜[ÙH‚ˆ[™›ÚYœY[™ÏH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÜY[™È‚‚ˆ[™›ÚYœ™XŞXÛ\šY]ËÚYÙ]”™XŞXÛ\•šY]Âˆ[™›ÚYšYH
+ÚYÜ™XŞXÛ\—ÜÙ][™ÜÈ‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚHŒ‚ˆ[™›ÚY˜Û\Ú[™[H™˜[ÙH‚ˆ[™›ÚY˜Û\ÔY[™ÏH™˜[ÙH‚ˆ[™›ÚYœY[™Ôİ\H[Y[‹Ü^Y\—ÜÙ][™Ü×Ü™XŞXÛ\—ÜY[™×Ú‚ˆ[™›ÚYœY[™ÕÜH[Y[‹Ù›Øİ\×ÜØY™WÜY[™×İˆ‚ˆ[™›ÚYœY[™Ñ[™H[Y[‹Ü^Y\—ÜÙ][™Ü×Ü™XŞXÛ\—ÜY[™×Ú‚ˆ[™›ÚYœY[™Ğ›İÛOH[Y[‹Ù›Øİ\×ÜØY™WÜY[™×İˆ‚ˆ\›^[İ]ØÛÛœİ˜Z[›İÛWİĞ›İÛSÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[İ\İÔİ\ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİÕÜÙHœ\™[ˆÏ‚‚ˆØ[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]‚ˆØÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜Ø\™“X]\šX[Ø\™šY]Ï‚‚ˆÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜Ø\™“X]\šX[Ø\™šY]Âˆ[™›ÚYšYH
+ÚYØÛÛ[Y[×Ü[™[‚ˆ[™›ÚY›^[İ]İÚYH[Y[‹Ü^Y\—ØÛÛ[Y[×Ü[™[İÚY‚ˆ[™›ÚY›^[İ]ÚZYÚHŒ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[‘[™H[Y[‹Ü^Y\—ØÛÛ[Y[×Ü[™[ÛX\™Ú[—Ù[™‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[—İÜ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[›İÛOH[Y[‹Ü^Y\—ØÛÛ[Y[×Ü[™[ÛX\™Ú[—Ø›İÛH‚ˆ[™›ÚY˜Û\Ú[™[H™˜[ÙH‚ˆ[™›ÚY˜Û\ÔY[™ÏH™˜[ÙH‚ˆ[™›ÚYš\ÚXš[]OH™ÛÛ™H‚ˆ\˜Ø\™˜XÚÙÜ›İ[™ÛÛÜHˆĞĞÌQLQLQH‚ˆ\˜Ø\™ÛÜ›™\”˜Y]\ÏH[Y[‹Ü^Y\—ÜÚYWÜ[™[ØÛÜ›™\—Ü˜Y]\È‚ˆ\˜Ø\™[]˜][ÛH[Y[‹Ü^Y\—ÜÚYWÜ[™[Ù[]˜][Ûˆ‚ˆ\›^[İ]ØÛÛœİ˜Z[›İÛWİĞ›İÛSÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİÕÜÙHœ\™[‚‚ˆ[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚH›X]ÚÜ\™[‚ˆ[™›ÚY˜Û\Ú[™[H™˜[ÙH‚ˆ[™›ÚY˜Û\ÔY[™ÏH™˜[ÙH‚ˆ[™›ÚYœY[™ÏH[Y[‹Ü^Y\—ØÛÛ[Y[×Ü[™[ÜY[™È‚‚ˆ[˜ÛYH^[İ]H^[İ]Ú[˜ÛYWİšY[×ØÛÛ[Y[×Ü[™[ØÛÛ[ˆÏ‚‚ˆØ[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]‚ˆØÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜Ø\™“X]\šX[Ø\™šY]Ï‚‚ˆÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜Ø\™“X]\šX[Ø\™šY]Âˆ[™›ÚYšYH
+ÚYÛ]™WÜİ\\—ØÚ]Ú\İÜWÜ[™[‚ˆ[™›ÚY›^[İ]İÚYH[Y[‹Ü^Y\—ÜÚYWÜ[™[İÚY‚ˆ[™›ÚY›^[İ]ÚZYÚHŒ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[H[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[ˆ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[•ÜH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[—İÜ‚ˆ[™›ÚY›^[İ]ÛX\™Ú[›İÛOH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÛX\™Ú[—Ø›İÛH‚ˆ[™›ÚY˜Û\Ú[™[H™˜[ÙH‚ˆ[™›ÚY˜Û\ÔY[™ÏH™˜[ÙH‚ˆ[™›ÚYš\ÚXš[]OH™ÛÛ™H‚ˆ\˜Ø\™˜XÚÙÜ›İ[™ÛÛÜHˆĞĞÌQLQLQH‚ˆ\˜Ø\™ÛÜ›™\”˜Y]\ÏH[Y[‹Ü^Y\—ÜÚYWÜ[™[ØÛÜ›™\—Ü˜Y]\È‚ˆ\˜Ø\™[]˜][ÛH[Y[‹Ü^Y\—ÜÚYWÜ[™[Ù[]˜][Ûˆ‚ˆ\›^[İ]ØÛÛœİ˜Z[›İÛWİĞ›İÛSÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİÕÜÙHœ\™[‚‚ˆ[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]ˆ[™›ÚY›^[İ]İÚYH›X]ÚÜ\™[‚ˆ[™›ÚY›^[İ]ÚZYÚH›X]ÚÜ\™[‚ˆ[™›ÚY˜Û\Ú[™[H™˜[ÙH‚ˆ[™›ÚY˜Û\ÔY[™ÏH™˜[ÙH‚ˆ[™›ÚYœY[™ÏH[Y[‹Ü^Y\—ÜÚYWÜ[™[ÜY[™È‚‚ˆ[˜ÛYH^[İ]H^[İ]Ú[˜ÛYWÛ]™WÜİ\\—ØÚ]Ú\İÜWÜ[™[ØÛÛ[ˆÏ‚‚ˆØ[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]‚ˆØÛÛK™ÛÛÙÛK˜[™›ÚY›X]\šX[˜Ø\™“X]\šX[Ø\™šY]Ï‚‚ˆœ˜[YS^[İ]ˆ[™›ÚYšYH
+ÚYØÛÛ[Y[Ú[XYÙWİšY]Ù\ˆ‚ˆ[™›ÚY›^[İ]İÚYHŒ‚ˆ[™›ÚY›^[İ]ÚZYÚHŒ‚ˆ[™›ÚY˜˜XÚÙÜ›İ[™HÛÛÜ‹Ü^Y\—Ûİ™\›^WØ™È‚ˆ[™›ÚY˜ÛXÚØX›OHYH‚ˆ[™›ÚY™Y˜][›Øİ\ÒYÚYÚ[˜X›YH™˜[ÙH‚ˆ[™›ÚY™[]˜][ÛHŒŒ‚ˆ[™›ÚY™›Øİ\ØX›OHYH‚ˆ[™›ÚYš\ÚXš[]OH™ÛÛ™H‚ˆ\›^[İ]ØÛÛœİ˜Z[›İÛWİĞ›İÛSÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[[™İÑ[™ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[İ\İÔİ\ÙHœ\™[‚ˆ\›^[İ]ØÛÛœİ˜Z[ÜİÕÜÙHœ\™[‚‚ˆ[˜ÛYH^[İ]H^[İ]Ú[˜ÛYWİšY[×ØÛÛ[Y[Ú[XYÙWİšY]Ù\—ØÛÛ[ˆÏ‚ˆÑœ˜[YS^[İ]‚‚Ø[™›ÚY˜ÛÛœİ˜Z[^[İ]ÚYÙ]ÛÛœİ˜Z[^[İ]‚

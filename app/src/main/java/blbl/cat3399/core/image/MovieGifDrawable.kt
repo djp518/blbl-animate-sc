@@ -1,10 +1,13 @@
 package blbl.cat3399.core.image
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Movie
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.drawable.Animatable
 import android.graphics.drawable.Drawable
 import android.os.SystemClock
 import android.view.View
@@ -13,47 +16,92 @@ import blbl.cat3399.core.log.AppLog
 /**
  * 自己驱动的 GIF Drawable —— 用 API 1 就存在的 [Movie]，不依赖 `AnimatedImageDrawable`。
  *
- * 为什么不用 `AnimatedImageDrawable`（API 28 的 ImageDecoder 路径）：
- *  - 它**连第一帧都要靠 `scheduleSelf()` 推进**，而 scheduleSelf 最终走
- *    `Drawable.Callback.scheduleDrawable()` —— 也就是说 drawable 必须先挂到 View 上、
- *    且 View 已 attach 到窗口，`start()` 才有效。顺序搞反（先 start 再 setImageDrawable）
- *    的症状就是「占位正确、内容全透明」，在定制 ROM 上更容易踩到。
- *  - [Movie] 是纯 skia 解码 + 我们自己按时间 seek 帧，行为只取决于我们的代码。
- *
- * 驱动方式：`draw()` 里 `scheduleSelf(下一帧)`。只要宿主 View 画过一次就会自持下去。
- * 另外实现 `OnAttachStateChangeListener`：列表里滚动出屏再回来时（View detach → attach）
- * 调度链会断，靠 attach 回调重启，否则 GIF 会停在某帧不动。
+ * 为什么先画到离屏软件 [Bitmap] 再 `canvas.drawBitmap(..., bounds, paint)`：
+ * - 在 Android 6 (API 23) 等旧版系统的硬件加速 `Canvas` 上直接调用 `Movie.draw(canvas, ...)`，
+ *   DisplayList 缓存或 Skia 硬件路径会导致画面停留在首帧不动或无法缩放对齐 `bounds`。
+ * - 先在软件 `Canvas(frameBitmap)` 中执行 `movie.draw()`，再通过 `canvas.drawBitmap()` 绘制到
+ *   宿主硬件 `Canvas` 上，既绕过旧版系统 `Movie` 硬件加速缺陷，又自动适配 `bounds` 缩放与 Matrix。
  */
 internal class MovieGifDrawable(
     private val movie: Movie,
+    fallbackDurationMs: Int = MIN_PERIOD_MS,
 ) : Drawable(),
+    Animatable,
     View.OnAttachStateChangeListener {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val tick = Runnable { invalidateSelf() }
+    private val tick =
+        Runnable {
+            if (running) invalidateSelf()
+        }
 
+    private var frameBitmap: Bitmap? = null
+    private var frameCanvas: Canvas? = null
     private var startMs = -1L
+    private var running = true
     private var failed = false
-    private val periodMs = movie.duration().coerceAtLeast(MIN_PERIOD_MS)
+    private val periodMs = movie.duration().takeIf { it > 0 } ?: fallbackDurationMs.coerceAtLeast(MIN_PERIOD_MS)
 
     override fun draw(canvas: Canvas) {
         if (failed) return
         try {
+            val w = movie.width()
+            val h = movie.height()
+            if (w <= 0 || h <= 0) return
+
+            val bitmap = ensureFrameBitmap(w, h)
+            val offscreen = frameCanvas ?: return
+
             val now = SystemClock.uptimeMillis()
             if (startMs < 0L) startMs = now
-            movie.setTime(((now - startMs) % periodMs).toInt())
+            val relMs = if (running) ((now - startMs) % periodMs).toInt() else 0
+            movie.setTime(relMs)
 
-            val saveCount = canvas.save()
-            canvas.clipRect(bounds)
-            movie.draw(canvas, bounds.left.toFloat(), bounds.top.toFloat(), paint)
-            canvas.restoreToCount(saveCount)
+            bitmap.eraseColor(Color.TRANSPARENT)
+            movie.draw(offscreen, 0f, 0f, null)
 
-            scheduleSelf(tick, now + FRAME_MS)
+            if (!bounds.isEmpty) {
+                canvas.drawBitmap(bitmap, null, bounds, paint)
+            } else {
+                canvas.drawBitmap(bitmap, 0f, 0f, paint)
+            }
+
+            if (running) {
+                unscheduleSelf(tick)
+                scheduleSelf(tick, now + FRAME_MS)
+            }
         } catch (t: Throwable) {
             // 画在 View 的 onDraw 里，抛出去会整页崩溃 —— 记一次就停，退化成不显示。
             failed = true
+            running = false
             AppLog.w(TAG, "gif draw failed ${movie.width()}x${movie.height()}", t)
         }
     }
+
+    private fun ensureFrameBitmap(width: Int, height: Int): Bitmap {
+        val current = frameBitmap
+        if (current != null && !current.isRecycled && current.width == width && current.height == height) {
+            return current
+        }
+        val created = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        frameBitmap = created
+        frameCanvas = Canvas(created)
+        return created
+    }
+
+    override fun start() {
+        if (failed) return
+        running = true
+        if (startMs < 0L) startMs = SystemClock.uptimeMillis()
+        unscheduleSelf(tick)
+        invalidateSelf()
+    }
+
+    override fun stop() {
+        running = false
+        unscheduleSelf(tick)
+    }
+
+    override fun isRunning(): Boolean = running
 
     override fun setAlpha(alpha: Int) {
         paint.alpha = alpha
@@ -72,11 +120,11 @@ internal class MovieGifDrawable(
 
     override fun onViewAttachedToWindow(v: View) {
         startMs = -1L
-        invalidateSelf()
+        start()
     }
 
     override fun onViewDetachedFromWindow(v: View) {
-        unscheduleSelf(tick)
+        stop()
     }
 
     private companion object {

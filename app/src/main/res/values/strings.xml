@@ -136,4 +136,7 @@
     <string name="player_touch_boost_fmt">倍速播放 x%1$s</string>
     <string name="player_touch_brightness_fmt">亮度 %1$d%%</string>
     <string name="player_touch_volume_fmt">音量 %1$d%%</string>
+    <string name="live_btn_super_chat_history">醒目留言历史</string>
+    <string name="live_super_chat_history_title">醒目留言历史</string>
+    <string name="live_super_chat_history_empty">暂无醒目留言</string>
 </resources>
