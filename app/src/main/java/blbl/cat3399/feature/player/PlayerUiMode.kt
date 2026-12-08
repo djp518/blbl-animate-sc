@@ -730,6 +730,15 @@ internal object PlayerUiMode {
         applyPadding(binding.recyclerSettings, base.settingsRecyclerPadding)
 
         applyCardPanel(
+            panel = binding.liveSuperChatHistoryPanel,
+            baseWidthPx = base.settingsPanelWidthPx,
+            baseMargins = base.settingsPanelMargins,
+            baseCornerRadiusPx = base.settingsPanelCornerRadiusPx,
+            baseElevationPx = base.settingsPanelElevationPx,
+        )
+        (binding.recyclerLiveSuperChatHistory.parent?.parent as? View)?.let { applyPadding(it, base.settingsContainerPadding) }
+
+        applyCardPanel(
             panel = binding.commentsPanel,
             baseWidthPx = base.commentsPanelWidthPx,
             baseMargins = base.commentsPanelMargins,

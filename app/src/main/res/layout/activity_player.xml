@@ -458,6 +458,20 @@
                 />
 
             <ImageButton
+                android:id="@+id/btn_super_chat_history"
+                android:layout_width="?attr/playerOsdButtonTargetSize"
+                android:layout_height="?attr/playerOsdButtonTargetSize"
+                android:layout_marginEnd="?attr/playerOsdGap"
+                android:background="?attr/blblFocusBgRound"
+                android:contentDescription="@string/live_btn_super_chat_history"
+                android:focusable="true"
+                android:padding="?attr/playerOsdPadNormal"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_live_super_chat"
+                android:visibility="gone"
+                app:tint="@color/player_button_tint" />
+
+            <ImageButton
                 android:id="@+id/btn_comments"
                 android:layout_width="?attr/playerOsdButtonTargetSize"
                 android:layout_height="?attr/playerOsdButtonTargetSize"
@@ -1424,6 +1438,35 @@
             android:padding="@dimen/player_comments_panel_padding">
 
             <include layout="@layout/include_video_comments_panel_content" />
+
+        </androidx.constraintlayout.widget.ConstraintLayout>
+    </com.google.android.material.card.MaterialCardView>
+
+    <com.google.android.material.card.MaterialCardView
+        android:id="@+id/live_super_chat_history_panel"
+        android:layout_width="@dimen/player_side_panel_width"
+        android:layout_height="0dp"
+        android:layout_margin="@dimen/player_side_panel_margin"
+        android:layout_marginTop="@dimen/player_side_panel_margin_top"
+        android:layout_marginBottom="@dimen/player_side_panel_margin_bottom"
+        android:clipChildren="false"
+        android:clipToPadding="false"
+        android:visibility="gone"
+        app:cardBackgroundColor="#CC1E1E1E"
+        app:cardCornerRadius="@dimen/player_side_panel_corner_radius"
+        app:cardElevation="@dimen/player_side_panel_elevation"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <androidx.constraintlayout.widget.ConstraintLayout
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clipChildren="false"
+            android:clipToPadding="false"
+            android:padding="@dimen/player_side_panel_padding">
+
+            <include layout="@layout/include_live_super_chat_history_panel_content" />
 
         </androidx.constraintlayout.widget.ConstraintLayout>
     </com.google.android.material.card.MaterialCardView>
