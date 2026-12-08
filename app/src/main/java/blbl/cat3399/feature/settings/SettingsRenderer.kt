@@ -377,7 +377,7 @@ class SettingsRenderer(
                         SettingId.PlayerAutoSkipServerBaseUrl,
                         "空降助手服务器地址",
                         prefs.playerAutoSkipServerBaseUrl,
-                        null,
+                        "默认 ${blbl.cat3399.core.prefs.AppPrefs.DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL}，官方换地址时可在此修改",
                     ),
                     SettingEntry(SettingId.PlayerOpenDetailBeforePlay, "播放前打开详情页", if (prefs.playerOpenDetailBeforePlay) "开" else "关", null),
                     SettingEntry(SettingId.PlayerPlaybackMode, "播放模式", SettingsText.playbackModeText(prefs.playerPlaybackMode), null),

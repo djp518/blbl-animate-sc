@@ -1,15 +1,17 @@
 package blbl.cat3399.core.prefs
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppPrefsTest {
     @Test
     fun normalizePlayerAutoSkipServerBaseUrl_should_trim_and_remove_trailing_slash() {
-        val normalized = AppPrefs.normalizePlayerAutoSkipServerBaseUrl("  https://bsbsb.top/  ")
+        val normalized = AppPrefs.normalizePlayerAutoSkipServerBaseUrl("  https://bsb.wuyuan.dev/  ")
 
-        assertEquals("https://bsbsb.top", normalized)
+        assertEquals("https://bsb.wuyuan.dev", normalized)
     }
 
     @Test
@@ -22,8 +24,25 @@ class AppPrefsTest {
     @Test
     fun normalizePlayerAutoSkipServerBaseUrl_should_reject_invalid_values() {
         assertNull(AppPrefs.normalizePlayerAutoSkipServerBaseUrl(""))
-        assertNull(AppPrefs.normalizePlayerAutoSkipServerBaseUrl("bsbsb.top"))
-        assertNull(AppPrefs.normalizePlayerAutoSkipServerBaseUrl("https://bsbsb.top/api?x=1"))
+        assertNull(AppPrefs.normalizePlayerAutoSkipServerBaseUrl("bsb.wuyuan.dev"))
+        assertNull(AppPrefs.normalizePlayerAutoSkipServerBaseUrl("https://bsb.wuyuan.dev/api?x=1"))
+    }
+
+    @Test
+    fun legacyAutoSkipServerBaseUrl_should_be_detected_and_defaults_point_to_new_host() {
+        assertEquals("https://bsb.wuyuan.dev", AppPrefs.DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL)
+        assertEquals(
+            AppPrefs.DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL,
+            AppPrefs.FALLBACK_PLAYER_AUTO_SKIP_SERVER_BASE_URL,
+        )
+
+        // 旧域名与旧 IP 都应判定为失效地址，读到后回落到默认值。
+        assertTrue(AppPrefs.isLegacyPlayerAutoSkipServerBaseUrl("https://bsbsb.top"))
+        assertTrue(AppPrefs.isLegacyPlayerAutoSkipServerBaseUrl("https://bsbsb.top/"))
+        assertTrue(AppPrefs.isLegacyPlayerAutoSkipServerBaseUrl("http://154.222.28.109"))
+        assertFalse(AppPrefs.isLegacyPlayerAutoSkipServerBaseUrl("https://bsb.wuyuan.dev"))
+        assertFalse(AppPrefs.isLegacyPlayerAutoSkipServerBaseUrl("https://example.com"))
+        assertFalse(AppPrefs.isLegacyPlayerAutoSkipServerBaseUrl(null))
     }
 
     @Test

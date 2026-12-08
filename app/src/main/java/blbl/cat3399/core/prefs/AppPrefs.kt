@@ -585,12 +585,20 @@ class AppPrefs(context: Context) {
         }
 
     var playerAutoSkipServerBaseUrl: String
-        get() =
-            normalizePlayerAutoSkipServerBaseUrl(prefs.getString(KEY_PLAYER_AUTO_SKIP_SERVER_BASE_URL, null))
-                ?: DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL
+        get() {
+            val stored =
+                normalizePlayerAutoSkipServerBaseUrl(prefs.getString(KEY_PLAYER_AUTO_SKIP_SERVER_BASE_URL, null))
+            if (stored == null) return DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL
+            // 官方服务换域名后，老版本可能已经把失效地址存进了 prefs；这里一并清掉走新默认值。
+            if (isLegacyPlayerAutoSkipServerBaseUrl(stored)) {
+                prefs.edit().remove(KEY_PLAYER_AUTO_SKIP_SERVER_BASE_URL).apply()
+                return DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL
+            }
+            return stored
+        }
         set(value) {
             val normalized = normalizePlayerAutoSkipServerBaseUrl(value) ?: DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL
-            if (normalized == DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL) {
+            if (normalized == DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL || isLegacyPlayerAutoSkipServerBaseUrl(normalized)) {
                 prefs.edit().remove(KEY_PLAYER_AUTO_SKIP_SERVER_BASE_URL).apply()
             } else {
                 prefs.edit().putString(KEY_PLAYER_AUTO_SKIP_SERVER_BASE_URL, normalized).apply()
@@ -1325,8 +1333,21 @@ class AppPrefs(context: Context) {
         val PLAYER_HOLD_SCRUB_SECONDS_OPTIONS: Set<Int> = linkedSetOf(5, 8, 10, 12, 15, 17, 20, 22, 25, 27, 30)
         const val PLAYER_HOLD_SCRUB_SECONDS_DEFAULT = 10
 
-        const val DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL = "https://bsbsb.top"
-        const val FALLBACK_PLAYER_AUTO_SKIP_SERVER_BASE_URL = "http://154.222.28.109"
+        /**
+         * 空降助手（SponsorBlock 兼容服务）官方地址。
+         *
+         * 原项目因合规通知于 2026-12 关停，旧域名 bsbsb.top 只剩停服公告，接口全部失效；
+         * 现由新维护者接手，接口地址迁移到 bsb.wuyuan.dev，路径与参数完全兼容。
+         * 地址以后还可能变，所以设置页里保留了自定义入口（[playerAutoSkipServerBaseUrl]）。
+         */
+        const val DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL = "https://bsb.wuyuan.dev"
+
+        /** 自定义地址出现网络级失败时回退到官方地址；与默认值相同时不会重复请求。 */
+        const val FALLBACK_PLAYER_AUTO_SKIP_SERVER_BASE_URL = DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL
+
+        /** 已停服的旧地址，读到后直接丢弃，回落到 [DEFAULT_PLAYER_AUTO_SKIP_SERVER_BASE_URL]。 */
+        private val LEGACY_PLAYER_AUTO_SKIP_SERVER_BASE_URLS: Set<String> =
+            setOf("https://bsbsb.top", "http://154.222.28.109")
 
         const val PLAYER_VIDEOSHOT_PREVIEW_SIZE_OFF = "off"
         const val PLAYER_VIDEOSHOT_PREVIEW_SIZE_SMALL = "small"
@@ -1443,6 +1464,11 @@ class AppPrefs(context: Context) {
             val url = value.toHttpUrlOrNull() ?: return null
             if (url.query != null || url.fragment != null) return null
             return url.toString().trimEnd('/')
+        }
+
+        internal fun isLegacyPlayerAutoSkipServerBaseUrl(normalized: String?): Boolean {
+            val value = normalized?.trim()?.trimEnd('/')?.lowercase()?.takeIf { it.isNotBlank() } ?: return false
+            return LEGACY_PLAYER_AUTO_SKIP_SERVER_BASE_URLS.contains(value)
         }
 
         fun normalizeThemePreset(value: String?): String {
